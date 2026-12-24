@@ -1886,6 +1886,7 @@ async function catalog(type, id, extra = {}) {
   }
   const genre = String(extra.genre || '').trim();
   const skip = Math.max(0, Number(extra.skip) || 0);
+  const isMainChannelsCatalog = id === CHANNEL_CATALOG_ID;
   let items;
   if (id === LIVE_EVENTS_CATALOG_ID) {
     const guirepoEvents = await getGuiRepoEvents().catch((error) => { sourceLog('catalog-guirepo-events-error', { message: String(error.message || error).slice(0, 160) }); return []; });
@@ -1913,14 +1914,14 @@ async function catalog(type, id, extra = {}) {
   }
   const matchingItems = items
     .filter((meta) => !search || normalizeText(`${meta.name} ${meta.description} ${(meta.genres || []).join(' ')}`).includes(search));
-  const filteredItems = id === CHANNEL_CATALOG_ID ? dedupeChannelCatalogMetas(matchingItems) : matchingItems;
+  const filteredItems = isMainChannelsCatalog ? dedupeChannelCatalogMetas(matchingItems) : matchingItems;
   if (id !== LIVE_EVENTS_CATALOG_ID) filteredItems.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
   return {
     metas: filteredItems
       // A API TV externa pode fornecer mais de 100 canais após a união de
       // `source=all`, `source=live` e Embed Canais. Não corte o catálogo
       // principal antes de o Stremio receber todos os canais disponíveis.
-      .slice(skip, skip + (id === CHANNEL_CATALOG_ID ? 500 : 100))
+      .slice(skip, skip + (isMainChannelsCatalog ? 500 : 100))
   };
 }
 
@@ -2549,11 +2550,41 @@ function youtubeVideoId(value) {
   } catch { return null; }
 }
 
+function applyLiveChannelProviderPriority(result) {
+  const streams = Array.isArray(result?.streams) ? result.streams : [];
+  const preferredOrder = ['TV a Cabo', 'EmbedTV', 'Rei dos Embeds'];
+  const fallbackOrder = ['BrFlixTV', 'Rede Canais', 'Rei dos Canais'];
+  const classify = (stream) => {
+    const text = [stream?.name, stream?.title, stream?.label, stream?.provider, stream?.sourceName,
+      stream?.source, stream?.url].filter(Boolean).join(' ').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    if (/tv\s*(?:a\s*)?cabo|tvacabo/.test(text)) return 'TV a Cabo';
+    if (/embed\s*tv|\bebtv\b/.test(text)) return 'EmbedTV';
+    if (/rei\s*(?:dos\s*)?embeds?|reidosembeds|livestream\.(?:pics|st)/.test(text)) return 'Rei dos Embeds';
+    if (/brflix/.test(text)) return 'BrFlixTV';
+    if (/rede\s*canais|redecanais/.test(text)) return 'Rede Canais';
+    if (/rei\s*dos\s*canais|reidoscanais/.test(text)) return 'Rei dos Canais';
+    return '';
+  };
+  const classified = streams.map((stream) => ({ stream, provider: classify(stream) }));
+  const preferred = classified.filter((item) => preferredOrder.includes(item.provider));
+  const selectedOrder = preferred.length ? preferredOrder : fallbackOrder;
+  const selected = (preferred.length ? preferred : classified.filter((item) => fallbackOrder.includes(item.provider)))
+    .sort((a, b) => selectedOrder.indexOf(a.provider) - selectedOrder.indexOf(b.provider))
+    .map((item) => item.stream);
+  return { ...(result && typeof result === 'object' ? result : {}), streams: selected };
+}
+
 async function streams(type, id, refreshedEmbedTv = false, deadlineAt = null) {
+  const isChannelRequest = type === 'tv' && [CHANNEL_PREFIX, EMBEDTV_CHANNEL_PREFIX, GUIREPO_CHANNEL_PREFIX]
+    .some((prefix) => String(id).startsWith(prefix));
+  const finalize = async (result) => {
+    const filtered = type === 'tv' ? await dropBlockedReiStreams(result) : result;
+    return isChannelRequest ? applyLiveChannelProviderPriority(filtered) : filtered;
+  };
   const isEmbedTvRequest = String(id).startsWith(EMBEDTV_CHANNEL_PREFIX) || String(id).startsWith(EMBEDTV_EVENT_PREFIX);
   if (!isEmbedTvRequest) {
     const result = await streamsInternal(type, id, refreshedEmbedTv, null);
-    return type === 'tv' ? dropBlockedReiStreams(result) : result;
+    return finalize(result);
   }
   const requestDeadlineAt = Number(deadlineAt) || Date.now() + EMBEDTV_STREAM_DEADLINE_MS;
   const result = await withTimeout(
@@ -2561,7 +2592,7 @@ async function streams(type, id, refreshedEmbedTv = false, deadlineAt = null) {
     Math.max(1, requestDeadlineAt - Date.now()),
     { streams: [] }
   );
-  return dropBlockedReiStreams(result);
+  return finalize(result);
 }
 async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadlineAt = null) {
   if (String(id).startsWith(EVENT_PREFIX)) sourceLog('rei-event-stream-request-start', { id, type });
@@ -6905,6 +6936,85 @@ async function findXtreamEntriesByTitle(type, title) {
   return sourceMatches.flat();
 }
 
+const clbtwPlaybackSearchCache = new Map();
+const CLBTW_PLAYBACK_SEARCH_CACHE_MS = 60_000;
+function clbtwPlaybackQuality(value) {
+  const text = String(value || '').toLowerCase();
+  if (/8k|4320p/.test(text)) return { rank: 6, label: '8K' };
+  if (/4k|2160p|uhd/.test(text)) return { rank: 5, label: '4K' };
+  if (/1440p|2k/.test(text)) return { rank: 4, label: 'QHD' };
+  if (/1080p|f(?:ull|ul)?[ ._-]?hd|\bfhd\b/.test(text)) return { rank: 3, label: 'FULL HD' };
+  if (/720p|\bhd\b/.test(text)) return { rank: 2, label: 'HD' };
+  if (/576p|480p|\bsd\b/.test(text)) return { rank: 1, label: 'SD' };
+  return { rank: 0, label: 'Auto' };
+}
+async function findClbtwPlaybackEntries(title, sources = []) {
+  const apiBase = String(CONFIG.LIVE_TV_API_BASE || CONFIG.TV_API_BASE || '').replace(/\/+$/, '');
+  const titleNames = [...titleVariants(title, 'tv')];
+  const search = titleNames.sort((a, b) => b.length - a.length)[0] || normalizeMatch(title);
+  if (!apiBase || !search || !sources.length) return [];
+  const sourceResults = await Promise.all(sources.map(async (source) => {
+    const sourceId = String(source.id || '').trim().toLowerCase();
+    const cacheKey = `${sourceId}|${search}`;
+    const cached = clbtwPlaybackSearchCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < CLBTW_PLAYBACK_SEARCH_CACHE_MS) return cached.items;
+    const matches = [];
+    let offset = 0;
+    let total = Infinity;
+    try {
+      while (offset < total && offset < 500) {
+        const params = new URLSearchParams({
+          source: 'xtream', sourceId, search, limit: '100', offset: String(offset)
+        });
+        const response = await fetch(`${apiBase}/channels?${params.toString()}`, {
+          headers: { accept: 'application/json', 'user-agent': 'IracemaTV/1.5.5' },
+          signal: AbortSignal.timeout(10_000)
+        });
+        if (!response.ok) throw new Error(`APITV HTTP ${response.status}`);
+        const payload = await response.json();
+        const failed = Array.isArray(payload?.failedSources) && payload.failedSources.some((item) =>
+          String(typeof item === 'string' ? item : item?.id || item?.sourceId || '').toLowerCase() === sourceId
+        );
+        if (failed) throw new Error('fonte Xtream indisponível na APITV');
+        const page = Array.isArray(payload?.items) ? payload.items : [];
+        const reportedTotal = Number(payload?.total);
+        if (Number.isFinite(reportedTotal)) total = reportedTotal;
+        else total = page.length;
+        for (const raw of page) {
+          const streamId = String(raw?.streamId || raw?.stream_id || '').trim();
+          const name = String(raw?.name || raw?.title || '').trim();
+          if (!streamId || !name || String(raw?.sourceId || sourceId).toLowerCase() !== sourceId) continue;
+          const variants = titleVariants(name, 'tv');
+          if (!titleNames.some((variant) => variants.has(variant))) continue;
+          const extension = String(raw?.extension || raw?.container_extension || 'ts').replace(/^\./, '');
+          const quality = clbtwPlaybackQuality(`${raw?.quality || raw?.stream_quality || raw?.resolution || ''} ${name}`);
+          const entry = xtreamEntry({
+            ...raw,
+            stream_id: streamId,
+            name,
+            displayName: name,
+            quality: quality.label,
+            container_extension: extension,
+            xtreamSource: source
+          }, 'live', extension);
+          matches.push({ entry, rank: quality.rank });
+        }
+        if (!page.length) break;
+        offset += page.length;
+      }
+      matches.sort((a, b) => b.rank - a.rank);
+      const bestMatch = matches[0]?.entry ? [matches[0].entry] : [];
+      clbtwPlaybackSearchCache.set(cacheKey, { at: Date.now(), items: bestMatch });
+      return bestMatch;
+    } catch (error) {
+      sourceLog('clbtw-playback-source-error', { source: sourceId, message: String(error.message || error).slice(0, 120) });
+      clbtwPlaybackSearchCache.set(cacheKey, { at: Date.now(), items: [] });
+      return [];
+    }
+  }));
+  return sourceResults.flat();
+}
+
 async function searchCatalogMetas(type, query, group, genre) {
   let results;
   try {
@@ -8976,6 +9086,107 @@ async function tmdbRankingCatalog(type, id, extra = {}) {
   return { metas };
 }
 
+const CLBTW_TV_API_PAGE_SIZE = 500;
+const CLBTW_TV_API_CACHE_TTL_MS = 5 * 60 * 1000;
+let clbtwTvApiCache = { at: 0, items: null, loading: null };
+
+async function getClbtwTvApiItems(force = false) {
+  if (!force && Array.isArray(clbtwTvApiCache.items) && Date.now() - clbtwTvApiCache.at < CLBTW_TV_API_CACHE_TTL_MS) {
+    return clbtwTvApiCache.items;
+  }
+  if (!force && clbtwTvApiCache.loading) return clbtwTvApiCache.loading;
+  const source = XTREAM_SOURCES.find((item) => String(item.id).toLowerCase() === 'clbtw');
+  if (!source) throw new Error('Fonte CLBTW não está configurada localmente para reprodução');
+  const apiBase = String(CONFIG.LIVE_TV_API_BASE || CONFIG.TV_API_BASE || '').replace(/\/$/, '');
+  if (!apiBase) throw new Error('Base da API TV não configurada');
+  clbtwTvApiCache.loading = (async () => {
+    const all = [];
+    let total = Infinity;
+    let offset = 0;
+    while (offset < total) {
+      const params = new URLSearchParams({ source: 'xtream', sourceId: 'clbtw', limit: String(CLBTW_TV_API_PAGE_SIZE), offset: String(offset) });
+      const response = await fetch(`${apiBase}/channels?${params.toString()}`, {
+        headers: { accept: 'application/json', 'user-agent': 'IracemaTV/1.5.5' },
+        signal: AbortSignal.timeout(30000)
+      });
+      if (!response.ok) throw new Error(`apitvaddonfree respondeu HTTP ${response.status}`);
+      const payload = await response.json();
+      if (!Array.isArray(payload?.items)) throw new Error('apitvaddonfree retornou payload sem items');
+      const page = payload.items;
+      const failures = Array.isArray(payload?.failedSources) ? payload.failedSources : [];
+      if (failures.some((failure) => String(failure).toLowerCase() === 'clbtw' || String(failure).toLowerCase().includes('clbtw'))) throw new Error('apitvaddonfree reportou falha da fonte clbtw');
+      const reportedTotal = Number(payload?.total);
+      if (Number.isFinite(reportedTotal)) total = reportedTotal;
+      if (!page.length) {
+        if (all.length >= total || total === 0) break;
+        throw new Error(`Página CLBTW vazia antes do fim do catálogo (offset ${offset}, total ${total})`);
+      }
+      for (const raw of page) {
+        const streamId = String(raw?.streamId || raw?.stream_id || '').trim();
+        if (!streamId || !/^\d+$/.test(streamId)) continue;
+        const item = {
+          ...raw,
+          stream_id: streamId,
+          name: raw.name || raw.title || `Canal ${streamId}`,
+          stream_icon: raw.image || raw.stream_icon || raw.logo || '',
+          category_name: raw.categoryName || raw.category_name || '',
+          category_id: raw.categoryId || raw.category_id || '',
+          container_extension: String(raw.extension || raw.container_extension || 'ts').replace(/^\./, ''),
+          xtreamSource: source,
+          fromClbtwTvApi: true
+        };
+        all.push(item);
+        xtreamTvCache.set(xtreamTvCacheKey(source, streamId), item);
+      }
+      offset += page.length;
+      sourceLog('clbtw-tv-api-page', { offset, pageCount: page.length, total: Number.isFinite(total) ? total : null });
+      if (page.length < CLBTW_TV_API_PAGE_SIZE && offset < total) {
+        throw new Error(`Página CLBTW incompleta (offset ${offset}, total ${total})`);
+      }
+      if (!Number.isFinite(total)) break;
+    }
+    clbtwTvApiCache = { at: Date.now(), items: all, loading: null };
+    sourceLog('clbtw-tv-api-catalog', { count: all.length, source: 'clbtw', pages: Math.ceil(offset / CLBTW_TV_API_PAGE_SIZE) });
+    return all;
+  })().catch((error) => {
+    clbtwTvApiCache.loading = null;
+    sourceLog('clbtw-tv-api-error', { message: String(error.message || error).slice(0, 180) });
+    throw error;
+  });
+  return clbtwTvApiCache.loading;
+}
+
+async function catalogClbtwTv(extra = {}) {
+  const items = await getClbtwTvApiItems();
+  const search = normalizeMatch(extra.search || '');
+  const genre = normalizeMatch(extra.genre || '');
+  const matching = items.filter((item) => {
+    const text = normalizeMatch(`${item.name} ${item.category_name}`);
+    return (!search || text.includes(search)) && (!genre || normalizeMatch(item.category_name) === genre || text.includes(genre));
+  });
+  const skip = Math.max(0, Number(extra.skip) || 0);
+  const metas = matching.slice(skip, skip + 100).map((item) => ({
+    id: `xtream-tv-source-clbtw-${item.stream_id}`,
+    type: 'tv',
+    name: item.name,
+    poster: item.stream_icon || undefined,
+    posterShape: 'landscape',
+    description: [item.category_name, 'Fonte • CLBTW'].filter(Boolean).join('\n'),
+    genres: item.category_name ? [item.category_name] : []
+  }));
+  sourceLog('catalog-tv-clbtw-api-ready', { count: metas.length, total: matching.length, skip, source: 'apitvaddonfree' });
+  return { metas };
+}
+
+async function findClbtwApiTvItem(streamId) {
+  const key = String(streamId || '');
+  const source = XTREAM_SOURCES.find((item) => String(item.id).toLowerCase() === 'clbtw');
+  if (!source) return null;
+  const cached = xtreamTvCache.get(xtreamTvCacheKey(source, key));
+  if (cached?.fromClbtwTvApi) return cached;
+  return (await getClbtwTvApiItems()).find((item) => String(item.stream_id) === key) || null;
+}
+
 builder.defineCatalogHandler(
   async ({ type, id, extra = {} }) => {
     let releaseM3uCatalog = null;
@@ -8984,11 +9195,11 @@ builder.defineCatalogHandler(
         const rankingType = id.includes('-series-') ? 'series' : 'movie';
         return await tmdbRankingCatalog(rankingType, id, extra);
       }
+      if (type === 'tv' && id === 'm3u-tv') return await catalogClbtwTv(extra);
       if (LiveTv.handlesCatalog(id)) return await LiveTv.catalog(type, id, extra);
       const xtreamType = id === 'm3u-movies' ? 'movie' : id === 'm3u-series' ? 'series' : id === 'm3u-tv' ? 'tv' : type;
       if (xtreamType === 'tv') {
-        // "Iracemaflix • TV ao vivo" vem da playlist M3U (clbtw). O Xtream
-        // só entra quando não há M3U configurada.
+        // TV ao vivo é resolvida antes deste fluxo e usa apenas a API CLBTW.
         if (M3U_SOURCES.length && id === 'm3u-tv') {
           sourceLog('catalog-tv-m3u-primary', { m3uSources: M3U_SOURCES.length });
         } else {
@@ -9139,7 +9350,7 @@ builder.defineCatalogHandler(
 
     } catch (error) {
       if (releaseM3uCatalog) releaseM3uCatalog([]);
-      sourceLog('m3u-catalog-error', { type, id, message: error.message });
+      sourceLog(id === 'm3u-tv' ? 'clbtw-tv-api-catalog-error' : 'm3u-catalog-error', { type, id, message: error.message });
 
       return {
         metas: []
@@ -9185,7 +9396,9 @@ builder.defineMetaHandler(
       if (!item) {
         try {
           const timeoutMs = Math.min(25000, Math.max(1, Number(source.xtreamTimeoutMs) || CHANNEL_XTREAM_TIMEOUT_MS));
-          const live = await xtreamTvRequest(source, 'get_live_streams', timeoutMs);
+          const live = source.id === 'clbtw'
+            ? [await findClbtwApiTvItem(tvId)].filter(Boolean)
+            : await xtreamTvRequest(source, 'get_live_streams', timeoutMs);
           const found = Array.isArray(live) ? live.find((candidate) => String(candidate.stream_id) === tvId) : undefined;
           item = found ? { ...found, xtreamSource: source } : undefined;
           if (item) xtreamTvCache.set(cacheKey, item);
@@ -9330,7 +9543,9 @@ builder.defineStreamHandler(
       if (!selected) {
         try {
           const timeoutMs = Math.min(25000, Math.max(1, Number(source.xtreamTimeoutMs) || CHANNEL_XTREAM_TIMEOUT_MS));
-          const live = await xtreamTvRequest(source, 'get_live_streams', timeoutMs);
+          const live = source.id === 'clbtw'
+            ? [await findClbtwApiTvItem(tvId)].filter(Boolean)
+            : await xtreamTvRequest(source, 'get_live_streams', timeoutMs);
           const found = Array.isArray(live) ? live.find((item) => String(item.stream_id) === tvId) : undefined;
           selected = found ? { ...found, xtreamSource: source } : undefined;
           if (selected) xtreamTvCache.set(cacheKey, selected);
@@ -9339,26 +9554,38 @@ builder.defineStreamHandler(
         }
       }
       let providerItems = [];
-      if (selected) {
+      if (selected?.fromClbtwTvApi) {
+        const playbackSourceIds = new Set(['cdn4k', 'lotlotdois', 'teleflixhd', 'blackbr']);
+        const playbackSources = XTREAM_SOURCES.filter((item) => playbackSourceIds.has(String(item.id || '').toLowerCase()));
+        providerItems = await findClbtwPlaybackEntries(selected.name, playbackSources);
+      } else if (selected) {
         providerItems = await withTimeout(
           findXtreamEntriesByTitle('tv', selected.name).catch(() => []),
           10_000,
           []
         );
       }
-      const xtreamItems = filterEntriesToSelectedQuality(
-        providerItems.length
+      const primaryClbtwItems = selected?.fromClbtwTvApi
+        ? [xtreamEntry(
+            { ...selected, xtreamSource: source, container_extension: selected.container_extension || 'ts' },
+            'live'
+          )]
+        : [];
+      const candidateItems = selected?.fromClbtwTvApi
+        ? [...primaryClbtwItems, ...providerItems]
+        : providerItems.length
           ? providerItems
           : selected
             ? [xtreamEntry(
                 { ...selected, xtreamSource: source, container_extension: selected.container_extension || 'ts' },
                 'live'
               )]
-            : [],
-        selected
-      );
+            : [];
+      const xtreamItems = selected?.fromClbtwTvApi
+        ? candidateItems
+        : filterEntriesToSelectedQuality(candidateItems, selected);
       let m3uItems = [];
-      if (!xtreamItems.length && selected) {
+      if (!xtreamItems.length && selected && !selected.fromClbtwTvApi) {
         try {
           const exactM3u = await withTimeout(
             ensurePlaylist().then(() => findRelatedEntriesByTitle('tv', selected.name)),
