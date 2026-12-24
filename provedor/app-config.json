@@ -89,12 +89,12 @@
   "LOCAL_SERIES_FALLBACK_ENABLED": false,
   "LOCAL_ANIME_FALLBACK_ENABLED": false,
   "TMDB_API_KEY": "12a263eb78c5a66bf238a09bf48a413b",
-  "M3U_URL": "http://clbtw.net/get.php?username=Juliabarboza&password=45UWes&type=m3u_plus",
+  "M3U_URL": "",
   "M3U_SOURCES": [
     {
       "id": "clbtw",
       "name": "clbtw",
-      "url": "http://clbtw.net/get.php?username=Juliabarboza&password=45UWes&type=m3u_plus",
+      "url": "",
       "enabled": true,
       "timeoutMs": 60000
     }
