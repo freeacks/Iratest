@@ -538,6 +538,14 @@ async function resolveProvider(providerId, pageUrl) {
   return { PROVIDERS, resolveProvider, _test: { timeoutMs: TIMEOUT_MS, isIpPublic, allowedHost, collectCandidates, collectIframes, looksLikeMediaUrl } };
 })();
 const { PROVIDERS, resolveProvider } = ProviderResolver;
+globalThis.canonicalTvGenreGlobal = (value) => {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  const key = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const aliases = { todos: '', abertos: 'Canais Abertos', 'canais abertos': 'Canais Abertos', 'tv aberta': 'TV Aberta', documentarios: 'Documentários', noticias: 'Notícias' };
+  return Object.prototype.hasOwnProperty.call(aliases, key) ? aliases[key] : text;
+};
+
 const LiveTv = (() => {
 const dns = require('node:dns').promises;
 const net = require('node:net');
@@ -551,8 +559,6 @@ const EMBED_CANAIS_PROVIDER = 'Emb Canais';
 const REI_EMB_PROVIDER = 'Rei Emb';
 const CHANNEL_CATALOG_ID = 'iracematv';
 const LIVE_EVENTS_CATALOG_ID = 'iracematv_events';
-const UPCOMING_EVENTS_CATALOG_ID = 'iracematv_upcoming';
-const ALL_EVENTS_CATALOG_ID = 'iracematv_all_events';
 const EMBEDTV_API_BASE = (CONFIG.EMBEDTV_API_BASE || APITV_BASE).replace(/\/$/, '');
 const EMBEDTV_FALLBACK_BASE = ''; // Somente o JSON enviado pelo usuário é fallback local.
 const EMBEDTV_SOURCE_REFERER = CONFIG.EMBEDTV_SOURCE_REFERER || 'https://embedtv.my/';
@@ -562,11 +568,11 @@ const EMBEDTV_API_TIMEOUT_MS = boundedInt(CONFIG.EMBEDTV_API_TIMEOUT_MS, 7000, 1
 // acomodar essa cadeia sem estourar antes da última tentativa.
 const EMBEDTV_STREAM_DEADLINE_MS = boundedInt(CONFIG.EMBEDTV_STREAM_DEADLINE_MS, 11000, 5000, 25000);
 const EMBEDTV_CHANNEL_CATALOG_ID = 'iracematv_embedtv';
-const EMBEDTV_EVENTS_CATALOG_ID = 'iracematv_agenda';
+const EMBEDTV_EVENTS_CATALOG_ID = 'iracematv_agenda'; // legado interno; não é exposto no manifesto
 const EMBEDTV_CHANNEL_PREFIX = 'iracematv_embedtv_channel_';
 const EMBEDTV_EVENT_PREFIX = 'iracematv_embedtv_event_';
 const GUIREPO_CHANNEL_CATALOG_ID = 'iracematv_guirepo';
-const GUIREPO_EVENTS_CATALOG_ID = 'iracematv_guirepo_events';
+const GUIREPO_EVENTS_CATALOG_ID = 'iracematv_guirepo_events'; // legado interno; não é exposto no manifesto
 const GUIREPO_CHANNEL_PREFIX = 'iracematv_guirepo_channel_';
 const GUIREPO_EVENT_PREFIX = 'iracematv_guirepo_event_';
 const CHANNEL_PREFIX = 'iracematv_channel_';
@@ -1064,7 +1070,7 @@ function saoPauloDate(value) {
   }).format(new Date(timestamp));
 }
 function eventStatus(event) {
-  const raw = event.status || event.state || event.live_status || event.event_status || event.status_text || event.status_label || event.match_status || '';
+  const raw = [event.status, event.state, event.live_status, event.event_status, event.status_text, event.status_label, event.statusBadge, event.status_badge, event.match_status].filter(Boolean).join(' ');
   const status = normalizeText(raw).replace(/[_-]+/g, ' ');
   if ([event.is_live, event.live, event.isLive, event.is_playing].some(isTruthyFlag) || /(^|\b)(live|ao vivo|ongoing|in progress|inprogress|playing|em andamento|in play|inplay)(\b|$)/.test(status)) return 'live';
   if (/finished|ended|completed|finalizado|encerrado|cancelled|canceled|adiado/.test(status)) return 'finished';
@@ -1079,7 +1085,7 @@ function eventStatus(event) {
     return now - start <= 5 * 60 * 60_000 ? 'live' : 'finished';
   }
   if (Number.isFinite(end) && now >= end) return 'finished';
-  if (/upcoming|scheduled|schedule|soon|programado|agendado|not started|nao iniciado|futuro|pendente|pre match|prematch|fixture/.test(status)) return 'upcoming';
+  if (/upcoming|scheduled|schedule|soon|em breve|programado|agendado|not started|nao iniciado|futuro|pendente|pre match|prematch|fixture/.test(status)) return 'upcoming';
   return 'unknown';
 }
 
@@ -1257,16 +1263,58 @@ function embedTvEpgWindow(epg, channelIdValue) {
   }
   return { current, next };
 }
+const TV_GENRE_ALIASES = {
+  'todos': null,
+  'abertos': 'Canais Abertos',
+  'canais abertos': 'Canais Abertos',
+  'tv aberta': 'TV Aberta',
+  'documentarios': 'Documentários',
+  'documentários': 'Documentários',
+  'noticias': 'Notícias',
+  'notícias': 'Notícias'
+};
+function canonicalTvGenre(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  const key = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return Object.prototype.hasOwnProperty.call(TV_GENRE_ALIASES, key) ? TV_GENRE_ALIASES[key] : text;
+}
+
 function embedTvChannelMeta(channel, epg) {
   const window = embedTvEpgWindow(epg, channel.id);
   const current = window.current?.title || '';
   const next = window.next?.title || '';
   return {
     id: embedTvChannelId(channel), type: 'tv', name: channel.name || channel.id,
-    ...(channel.image ? { poster: channel.image, background: channel.image } : {}), posterShape: 'landscape',
-    description: ['IracemaTV', `Canal • ${channel.name || channel.id}`, current ? `Agora • ${current}` : '', next ? `Próximo • ${next}` : '', `Provedor • ${channel.source_name}`].filter(Boolean).join('\n'),
-    genres: [channel.category || 'Outros'], releaseInfo: current ? `Agora: ${current}` : 'TV ao vivo'
+    ...((channel.preview || channel.preview_url || channel.previewUrl || channel.image) ? { poster: channel.preview || channel.preview_url || channel.previewUrl || channel.image, background: channel.preview || channel.preview_url || channel.previewUrl || channel.image } : {}),
+    ...((channel.preview || channel.preview_url || channel.previewUrl) ? { preview: channel.preview || channel.preview_url || channel.previewUrl } : {}), posterShape: 'landscape',
+    description: ['IracemaTV', current ? `Agora • ${current}` : '', next ? `Próximo • ${next}` : '', `Provedor • ${channel.source_name}`].filter(Boolean).join('\n'),
+    genres: [canonicalTvGenre(channel.category || 'Outros') || 'Outros'], releaseInfo: current ? `Agora: ${current}` : 'TV ao vivo'
   };
+}
+function eventImage(...values) {
+  for (const value of values) {
+    const raw = typeof value === 'object' && value ? (value.url || value.src || value.image || value.logo || '') : value;
+    const text = String(raw || '').trim();
+    const normalized = text.replace(/w_34,h_34/g, 'w_256,h_256');
+    if (/^https?:\/\//i.test(normalized)) return normalized;
+    if (normalized.startsWith('//')) return `https:${normalized}`;
+  }
+  return '';
+}
+function eventPoster(event) {
+  const league = event?.league || {};
+  const teams = event?.teams || {};
+  const home = teams.home || {};
+  const away = teams.away || {};
+  const card = Array.isArray(event?.providerSources) ? (event.providerSources[0]?.card || {}) : {};
+  return eventImage(
+    event?.preview, event?.preview_url, event?.previewUrl, event?.thumbnail, event?.thumb,
+    event?.banner, event?.poster, event?.image, event?.event_logo, event?.eventLogo, event?.logo,
+    event?.time1, event?.time2, card.homeLogo, card.awayLogo,
+    home.image, home.logo, home.logo_url, away.image, away.logo, away.logo_url,
+    league.image, league.logo, league.poster, league.banner
+  );
 }
 function embedTvEventMeta(event, status = eventStatus(event)) {
   const home = event.teams?.home?.name || '';
@@ -1276,11 +1324,11 @@ function embedTvEventMeta(event, status = eventStatus(event)) {
   const end = saoPauloDate(firstEventValue(event, EVENT_END_FIELDS));
   const statusLabel = status === 'live' ? 'AO VIVO' : status === 'upcoming' ? 'VAI ACONTECER' : status === 'finished' ? 'ENCERROU' : 'STATUS INDEFINIDO';
   const league = event.league?.name || event.category || 'Esportes';
-  const poster = event.league?.image || event.image || event.poster;
+  const poster = eventPoster(event);
   return {
     id: embedTvEventId(event), type: 'tv', name: event.title || teams || 'Evento esportivo',
-    ...(poster ? { poster, background: poster } : {}), posterShape: 'poster',
-    description: ['IracemaTV • Agenda esportiva', `Status • ${statusLabel}`, teams, `Competição • ${league}`, start ? `São Paulo • ${start}${end ? ` até ${end}` : ''}` : '', 'Provedor • EmbedTV'].filter(Boolean).join('\n'),
+    ...(poster ? { poster, background: poster } : {}), posterShape: 'landscape',
+    description: ['IracemaTV • Eventos esportivos', `Status • ${statusLabel}`, teams, `Competição • ${league}`, start ? `São Paulo • ${start}${end ? ` até ${end}` : ''}` : '', 'Provedor • EmbedTV'].filter(Boolean).join('\n'),
     genres: ['Esportes', league], releaseInfo: statusLabel
   };
 }
@@ -1329,6 +1377,19 @@ async function getEmbedCanaisChannels(force = false) {
 function embedCanaisKey(value) {
   return normalizeText(value).replace(/[^a-z0-9]+/g, '');
 }
+function embedCanaisKeys(channel) {
+  const values = [channel?.id, channel?.slug, channel?.name, channel?.title]
+    .filter((value) => value != null && String(value).trim());
+  const keys = new Set();
+  for (const value of values) {
+    const key = embedCanaisKey(value);
+    if (key) keys.add(key);
+    // A API pode publicar `embedcanais-<slug>`, enquanto o catálogo usa só o slug.
+    const unprefixed = key.replace(/^embedcanais/, '');
+    if (unprefixed) keys.add(unprefixed);
+  }
+  return [...keys];
+}
 function embedCanaisPlayerUrl(value) {
   const raw = String(value || '').trim();
   try {
@@ -1358,6 +1419,15 @@ async function getGuiRepoChannels(force = false) {
   if (!force && cached.data && Date.now() - cached.at < API_CACHE_MS) return cached.data;
   const payload = await fetchJson('/channels?source=guirepo&limit=500');
   const items = toArrayPayload(payload) || [];
+  const categoryNamesById = new Map((Array.isArray(payload?.categories) ? payload.categories : [])
+    .map((category) => [String(category.id), String(category.name || '').trim()])
+    .filter(([, name]) => name));
+  const channelCategories = (item) => {
+    const raw = Array.isArray(item.categoryNames) && item.categoryNames.length ? item.categoryNames : (Array.isArray(item.categories) ? item.categories : []);
+    const names = raw.map((value) => categoryNamesById.get(String(value)) || String(value || '').trim())
+      .filter(Boolean).filter((value, index, list) => list.indexOf(value) === index);
+    return names.length ? names : [guirepoCategoryName(item)];
+  };
   const channels = items.filter((item) => item && item.id).map((item) => ({
     ...item,
     __guirepo: true,
@@ -1368,9 +1438,9 @@ async function getGuiRepoChannels(force = false) {
     source_name: 'GuiRepo TV',
     image: item.image || item.logo_url || item.logo || '',
     logo_url: item.logo_url || item.image || item.logo || '',
-    category: guirepoCategoryName(item),
-    categoryName: guirepoCategoryName(item),
-    categoryNames: Array.isArray(item.categoryNames) ? item.categoryNames : (Array.isArray(item.categories) ? item.categories : [guirepoCategoryName(item)])
+    category: channelCategories(item).join(' • '),
+    categoryName: channelCategories(item)[0],
+    categoryNames: channelCategories(item)
   }));
   cache.guirepo.channels = { at: Date.now(), data: channels };
   sourceLog('guirepo-channel-catalog', { count: channels.length });
@@ -1394,13 +1464,174 @@ async function getGuiRepoEvents(force = false) {
   return events;
 }
 
+function isExcludedStreamSource(value) {
+  const text = typeof value === 'string' ? value : [value?.name, value?.title, value?.label, value?.provider, value?.source, value?.url, value?.stream_url, value?.hls_url].filter(Boolean).join(' ');
+  return /cdn4k|blackbr|blckbr|lotlot|\blot\b|teleflix/i.test(String(text || ''));
+}
+
+function duplicateChannelPlayerKey(stream) {
+  const text = [stream?.name, stream?.title, stream?.label, stream?.provider, stream?.source].filter(Boolean).join(' ');
+  if (/(?:embed|emb)\s*canais|playerembcanais|embedcanais/i.test(text)) return 'embed-canais';
+  if (/embed\s*tv|\bebtv\b/i.test(text)) return 'embedtv';
+  if (/rei\s*(?:dos\s*)?(?:embeds|canais)|rei\s*emb|brflix|cdn4k|blackbr|lotlot|teleflix|rede\s*canais|tv\s*(?:a|à)?\s*cabo/i.test(text)) return '';
+  const url = String(stream?.url || stream?.stream_url || stream?.hls_url || '');
+  try {
+    const host = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+    if (/embedcanais|embcanais/i.test(host)) return 'embed-canais';
+    return host ? `site:${host}` : '';
+  } catch {
+    const host = text.match(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/i)?.[0]?.toLowerCase();
+    return host ? `site:${host}` : '';
+  }
+}
+
+function dedupeDuplicateChannelPlayers(streams) {
+  const urls = new Set();
+  const providers = new Set();
+  return streams.filter((stream) => {
+    const url = String(stream?.url || stream?.ytId || '');
+    if (url && urls.has(url)) return false;
+    if (url) urls.add(url);
+    const key = duplicateChannelPlayerKey(stream);
+    if (key && providers.has(key)) return false;
+    if (key) providers.add(key);
+    return true;
+  });
+}
+
+function channelMatchKey(value) {
+  const raw = String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  return /^hbo\s*\+$/.test(raw) || normalizeText(raw) === 'hbo plus' ? 'hbo plus' : normalizeText(raw);
+}
+
+// ---------------------------------------------------------------------------
+// Fotos de canais: quando o preview falha (403/404), usa a foto original.
+// Cada URL é verificada em segundo plano e o resultado fica em cache.
+// ---------------------------------------------------------------------------
+const CHANNEL_IMAGE_CACHE = new Map();
+const CHANNEL_IMAGE_OK_MS = 6 * 60 * 60 * 1000;
+const CHANNEL_IMAGE_BAD_MS = 30 * 60 * 1000;
+let channelImageInflight = 0;
+
+function channelImageCandidates(channel) {
+  const list = [
+    channel?.preview, channel?.preview_url, channel?.previewUrl, channel?.thumbnail, channel?.thumbnail_url,
+    channel?.photo?.url || channel?.photo?.src || channel?.photo?.image || channel?.photo,
+    channel?.photo_url, channel?.photoUrl, channel?.channel_photo, channel?.channelPhoto,
+    channel?.channel_image, channel?.channelImage, channel?.logo_url, channel?.logoUrl, channel?.logo,
+    channel?.logo_image, channel?.poster, channel?.image, channel?.stream_icon, channel?.streamIcon,
+    channel?.cover, channel?.channel_logo, channel?.channelLogo, channel?.icon, channel?.icon_url, channel?.iconUrl
+  ].map((value) => eventImage(value)).filter(Boolean);
+  for (const source of Array.isArray(channel?.providerSources) ? channel.providerSources : []) {
+    const card = source?.card || {};
+    const extra = eventImage(source?.logo, source?.icon, source?.image, source?.poster, card.homeLogo);
+    if (extra) list.push(extra);
+  }
+  return [...new Set(list)];
+}
+
+function channelImageCacheState(url) {
+  const entry = CHANNEL_IMAGE_CACHE.get(url);
+  if (!entry) return null;
+  if (Date.now() - entry.at > (entry.ok ? CHANNEL_IMAGE_OK_MS : CHANNEL_IMAGE_BAD_MS)) {
+    CHANNEL_IMAGE_CACHE.delete(url);
+    return null;
+  }
+  return entry;
+}
+
+async function checkChannelImage(url) {
+  const headers = { 'User-Agent': DEFAULT_UA, Accept: 'image/*, */*' };
+  let ok = false;
+  try {
+    const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(8000), headers });
+    const type = String(response.headers.get('content-type') || '').toLowerCase();
+    ok = response.ok && (!type || type.startsWith('image/'));
+    await response.body?.cancel().catch(() => {});
+  } catch { ok = false; }
+  CHANNEL_IMAGE_CACHE.set(url, { ok, at: Date.now() });
+  sourceLog('channel-image-check', { ok, host: (() => { try { return new URL(url).hostname; } catch { return ''; } })() });
+  return ok;
+}
+
+function scheduleChannelImageCheck(url) {
+  if (!url || channelImageCacheState(url) || CHANNEL_IMAGE_CACHE.has(url) || channelImageInflight >= 6) return;
+  channelImageInflight += 1;
+  checkChannelImage(url).finally(() => { channelImageInflight -= 1; });
+}
+
+function pickChannelImage(channel) {
+  const candidates = channelImageCandidates(channel);
+  if (!candidates.length) return { image: '', preview: '' };
+  let firstUnchecked = '';
+  for (const url of candidates) {
+    const state = channelImageCacheState(url);
+    if (state?.ok) return { image: url, preview: candidates[0] === url ? url : '' };
+    if (!state && !firstUnchecked) firstUnchecked = url;
+    scheduleChannelImageCheck(url);
+  }
+  return { image: firstUnchecked || candidates[0], preview: '' };
+}
+
+// ---------------------------------------------------------------------------
+// Streams do Rei (Rei dos Embeds / Rei dos Canais): se responderem 403/404
+// não podem aparecer como player no Stremio.
+// ---------------------------------------------------------------------------
+const REI_STREAM_STATUS_CACHE = new Map();
+const REI_STREAM_STATUS_MS = 3 * 60 * 1000;
+
+function isReiProviderStream(stream) {
+  const text = `${stream?.name || ''} ${stream?.title || ''}`;
+  if (/rei\s*dos\s*embeds|rei\s*dos\s*canais|reidosembeds|rei\s*emb/i.test(text)) return true;
+  try {
+    const url = new URL(String(stream?.url || ''));
+    const base = addonPublicBaseUrl();
+    if (base && String(stream.url).startsWith(base) && /\/rei-(?:direct|hls)\.m3u8/i.test(url.pathname)) return true;
+    return /(?:^|\.)(?:livestream\.(?:pics|st)|xn--decasa-9ua\.beer|reidosembeds\.[a-z]+|iill\.top)$/i.test(url.hostname);
+  } catch { return false; }
+}
+
+async function probeReiStream(stream) {
+  const key = String(stream?.url || '');
+  const cached = REI_STREAM_STATUS_CACHE.get(key);
+  if (cached && Date.now() - cached.at < REI_STREAM_STATUS_MS) return cached.ok;
+  const request = (stream?.behaviorHints?.proxyHeaders?.request) || {};
+  let ok = true;
+  try {
+    const response = await fetch(key, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(6000),
+      headers: { ...request, Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*', Range: 'bytes=0-2047' }
+    });
+    ok = ![401, 403, 404, 410, 451, 502, 503].includes(response.status) && response.status < 500;
+    await response.body?.cancel().catch(() => {});
+    REI_STREAM_STATUS_CACHE.set(key, { ok, at: Date.now(), status: response.status });
+    sourceLog('rei-stream-status', { ok, status: response.status, host: (() => { try { return new URL(key).hostname; } catch { return ''; } })() });
+    return ok;
+  } catch {
+    // Falha de rede/timeout não confirma bloqueio: mantém o player.
+    return true;
+  }
+}
+
+async function dropBlockedReiStreams(result) {
+  const streams = Array.isArray(result?.streams) ? result.streams : [];
+  const reiStreams = streams.filter(isReiProviderStream);
+  if (!reiStreams.length) return result;
+  const statuses = await withTimeout(Promise.all(reiStreams.map((stream) => probeReiStream(stream))), 9000, null);
+  if (!statuses) return result;
+  const blocked = new Set(reiStreams.filter((_stream, index) => statuses[index] === false));
+  if (!blocked.size) return result;
+  return { ...result, streams: streams.filter((stream) => !blocked.has(stream)) };
+}
+
 async function getGuiRepoStreams(item, event = false) {
   const rawId = item?.__guirepoId || item?.id;
   if (!rawId) return { streams: [] };
   const route = event ? 'sports' : 'channels';
   const payload = await fetchJson(`/${route}/${encodeURIComponent(String(rawId))}/streams`);
   const values = toArrayPayload(payload) || [];
-  const streams = values.filter((value) => value && (value.url || value.stream_url || value.hls_url)).map((value, index) => {
+  const streams = values.filter((value) => value && !isExcludedStreamSource(value) && (value.url || value.stream_url || value.hls_url)).map((value, index) => {
     const url = value.url || value.stream_url || value.hls_url;
     const referer = value.referer || value.referrer || '';
     const provider = String(value.source || item.source_name || 'TV').replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim() || 'TV';
@@ -1411,7 +1642,7 @@ async function getGuiRepoStreams(item, event = false) {
     if (origin) request.Origin = origin;
     const convertedUrl = reiProxyUrl({ url, referer });
     return {
-      name: `📡 ${cleanLabel || provider}${index ? ` ${index + 1}` : ''}`,
+      name: `📡 ${cleanLabel || provider}`,
       title: ['IracemaTV', `${event ? 'Evento' : 'Canal'} • ${item.name || item.title || (event ? 'Jogo' : 'Canal')}`, `Provedor • ${provider}`, 'Ao vivo'].join('\n'),
       url: convertedUrl || url,
       ...( /\.(?:m3u8|mpd)(?:$|[?#])/i.test(url) || /(?:__index|error)\.txt(?:$|[?#])/i.test(url) ? { type: /\.mpd(?:$|[?#])/i.test(url) ? 'dash' : 'hls' } : {}),
@@ -1463,13 +1694,14 @@ async function getChannels(force = false) {
     cache.errors.embedCanais = error.message;
     sourceLog('embedcanais-catalog-error', { message: error.message });
   }
-  const embedByKey = new Map(embedChannels.flatMap((channel) => [
-    [embedCanaisKey(channel.slug), channel],
-    [embedCanaisKey(channel.name), channel]
-  ].filter(([key]) => key)));
+  const embedByKey = new Map();
+  for (const channel of embedChannels) {
+    for (const key of embedCanaisKeys(channel)) {
+      if (!embedByKey.has(key)) embedByKey.set(key, channel);
+    }
+  }
   const merged = mergedSources.map((channel) => {
-    const match = embedByKey.get(embedCanaisKey(channel.id || channel.name || channel.title)) ||
-      embedByKey.get(embedCanaisKey(channel.name || channel.title));
+    const match = embedCanaisKeys(channel).map((key) => embedByKey.get(key)).find(Boolean);
     const matchUrl = match?.href || match?.url || match?.sourceUrl || match?.source_url || match?.embed_url;
     if (!matchUrl) return channel;
     const alternate = {
@@ -1481,9 +1713,11 @@ async function getChannels(force = false) {
     const embeds = Array.isArray(channel.embeds) ? channel.embeds : [];
     return { ...channel, embeds: embeds.some((embed) => (typeof embed === 'string' ? embed : embed?.embed_url) === alternate.embed_url) ? embeds : [...embeds, alternate] };
   });
-  const existingNames = new Set(merged.map((item) => normalizeText(item.name || item.title)));
-  const extraEmbedChannels = embedChannels.filter((channel) => !existingNames.has(normalizeText(channel.name))).map((channel) => ({
-    id: `embedcanais-${slug(channel.slug || channel.name)}`,
+  const existingEmbedKeys = new Set(merged.flatMap((item) => embedCanaisKeys(item)));
+  const extraEmbedChannels = embedChannels.filter((channel) =>
+    !embedCanaisKeys(channel).some((key) => existingEmbedKeys.has(key))
+  ).map((channel) => ({
+    id: `embedcanais-${slug(String(channel.id || channel.slug || channel.name || 'canal').replace(/^embedcanais-/i, ''))}`,
     name: channel.name || channel.slug || 'Canal',
     category: channel.category || 'Outros',
     logo_url: channel.image,
@@ -1530,39 +1764,85 @@ async function safeEvents(status = null) {
   }
 }
 
+function canonicalTvGenreGlobal(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  const key = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const aliases = { todos: '', abertos: 'Canais Abertos', 'canais abertos': 'Canais Abertos', 'tv aberta': 'TV Aberta', documentarios: 'Documentários', noticias: 'Notícias' };
+  return Object.prototype.hasOwnProperty.call(aliases, key) ? aliases[key] : text;
+}
+
 function channelMeta(channel) {
   const name = String(channel.name || channel.title || 'Canal');
-  const category = String(channel.category || channel.category_name || channel.genre || 'Outros').trim() || 'Outros';
+  const category = globalThis.canonicalTvGenreGlobal(String(channel.category || channel.category_name || channel.genre || 'Outros').trim()) || 'Outros';
+  const genres = [...new Set([...(Array.isArray(channel.categoryNames) ? channel.categoryNames : []), ...category.split(' • ')].map(globalThis.canonicalTvGenreGlobal).filter(Boolean))];
   const current = channel.now_playing_title || channel.epg?.current?.title || '';
   const next = channel.epg?.next?.title || '';
-  const poster = channel.logo_url || channel.logo || channel.poster || channel.image || undefined;
-  const description = ['IracemaTV', `Canal • ${name}`, current ? `Agora • ${current}` : '', next ? `Próximo • ${next}` : '', channel.description || ''].filter(Boolean).join('\n');
+  // Preview primeiro; se o preview não abrir (403/404), usa a foto/logo original.
+  const picked = pickChannelImage(channel);
+  const preview = picked.preview;
+  const poster = picked.image || undefined;
+  const description = ['IracemaTV', current ? `Agora • ${current}` : '', next ? `Próximo • ${next}` : '', channel.description || ''].filter(Boolean).join('\n');
   return {
     id: channel.__guirepo ? guirepoChannelId(channel) : channelId(channel), type: 'tv', name,
-    ...(poster ? { poster } : {}), posterShape: 'square',
+    ...(poster ? { poster } : {}),
+    ...(preview ? { preview } : {}), posterShape: 'landscape',
     ...(poster ? { background: poster } : {}),
     description: description || `${name} • ${category}`,
-    genres: [category], releaseInfo: current ? `Agora: ${current}` : 'TV ao vivo'
+    genres: genres.length ? genres : ['Outros'], releaseInfo: current ? `Agora: ${current}` : 'TV ao vivo'
   };
+}
+
+function eventPosterCardUrl(event, homeName, awayName, homeLogo, awayLogo, competition) {
+  if (!event?.__guirepo && !event?.providerSources) return '';
+  const base = addonPublicBaseUrl();
+  if (!base || !homeName || !awayName) return '';
+  const url = new URL('/api/event-poster', `${base}/`);
+  url.searchParams.set('home', homeName);
+  url.searchParams.set('away', awayName);
+  url.searchParams.set('homeLogo', homeLogo || '');
+  url.searchParams.set('awayLogo', awayLogo || '');
+  url.searchParams.set('competition', competition || 'Esportes');
+  return url.toString();
 }
 
 function eventMeta(event, forcedStatus = eventStatus(event)) {
   const title = String(event.title || event.name || 'Evento ao vivo');
   const category = eventCategory(event);
-  const teams = [event.time1_name, event.time2_name].filter(Boolean).join(' x ');
-  const poster = event.poster || event.image || event.event_logo || undefined;
-  const date = event.start_time || event.starts_at || event.start_at || event.scheduled_at || event.kickoff || event.date_time || event.startDate || event.start || event.date || '';
+  const card = Array.isArray(event?.providerSources) ? (event.providerSources[0]?.card || {}) : {};
+  const homeName = event.time1_name || card.homeName || event.teams?.home?.name || '';
+  const awayName = event.time2_name || card.awayName || event.teams?.away?.name || '';
+  const teams = [homeName, awayName].filter(Boolean).join(' x ');
+  const poster = eventPosterCardUrl(event, homeName, awayName, card.homeLogo || event.time1, card.awayLogo || event.time2, event.competition || category) || eventPoster(event) || undefined;
+  const encodedDate = String(event.id || '').match(/:(\d{8})$/)?.[1] || '';
+  const time = String(event.timeStr || '').match(/^\d{1,2}:\d{2}$/)?.[0] || '';
+  const guiDate = encodedDate && time ? `${encodedDate.slice(0, 4)}-${encodedDate.slice(4, 6)}-${encodedDate.slice(6, 8)} ${time}:00` : '';
+  const date = firstEventValue(event, EVENT_START_FIELDS) || guiDate;
+  const formattedStart = date ? saoPauloDate(date) : '';
+  const statusLabel = forcedStatus === 'live' ? 'AO VIVO' : forcedStatus === 'upcoming' ? 'VAI COMEÇAR' : forcedStatus === 'finished' ? 'ENCERRADO' : 'STATUS NÃO INFORMADO';
   return {
-    id: event.__guirepo ? guirepoEventId(event) : eventId(event), type: 'tv', name: title,
-    ...(poster ? { poster, background: poster } : {}), posterShape: 'poster',
-    description: [event.description, event.competition, teams, date, `Provedor • ${event.source_name || 'Rei dos Canais'}`].filter(Boolean).join('\n') || title,
+    id: event.__guirepo ? guirepoEventId(event) : eventId(event), type: 'tv', name: `${formattedStart ? `${formattedStart} • ` : ''}${title}`,
+    ...(poster ? { poster, background: poster } : {}), posterShape: 'landscape',
+    description: [event.description, event.competition, teams, formattedStart ? `${statusLabel} • São Paulo • ${formattedStart}` : statusLabel, `Provedor • ${event.source_name || 'Rei dos Canais'}`].filter(Boolean).join('\n') || title,
     genres: ['Eventos', category],
-    releaseInfo: forcedStatus === 'live' ? 'Ao vivo agora' : forcedStatus === 'upcoming' ? 'Em breve' : forcedStatus === 'finished' ? 'Encerrado' : 'Status não informado'
+    releaseInfo: forcedStatus === 'live' ? 'AO VIVO' : forcedStatus === 'upcoming' ? (formattedStart ? `Vai começar ${formattedStart}` : 'Vai começar') : forcedStatus === 'finished' ? 'ENCERRADO' : (formattedStart ? `Início ${formattedStart}` : 'Status não informado')
   };
 }
 
 function handlesCatalog(id) {
-  return [CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, UPCOMING_EVENTS_CATALOG_ID, ALL_EVENTS_CATALOG_ID, EMBEDTV_CHANNEL_CATALOG_ID, EMBEDTV_EVENTS_CATALOG_ID, GUIREPO_CHANNEL_CATALOG_ID, GUIREPO_EVENTS_CATALOG_ID].includes(String(id));
+  return [CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, EMBEDTV_CHANNEL_CATALOG_ID, EMBEDTV_EVENTS_CATALOG_ID, GUIREPO_CHANNEL_CATALOG_ID, GUIREPO_EVENTS_CATALOG_ID].includes(String(id));
+}
+
+function dedupeChannelCatalogMetas(metas) {
+  const byName = new Map();
+  for (const item of metas) {
+    const key = normalizeText(item.name).replace(/[^a-z0-9]/g, '') || `id:${item.id}`;
+    const previous = byName.get(key);
+    const itemIsGuiRepo = String(item.id || '').startsWith(GUIREPO_CHANNEL_PREFIX);
+    const previousIsGuiRepo = String(previous?.id || '').startsWith(GUIREPO_CHANNEL_PREFIX);
+    if (!previous || (itemIsGuiRepo && !previousIsGuiRepo)) byName.set(key, item);
+  }
+  return [...byName.values()];
 }
 
 async function catalog(type, id, extra = {}) {
@@ -1607,24 +1887,36 @@ async function catalog(type, id, extra = {}) {
   const genre = String(extra.genre || '').trim();
   const skip = Math.max(0, Number(extra.skip) || 0);
   let items;
-  if (id === LIVE_EVENTS_CATALOG_ID || id === UPCOMING_EVENTS_CATALOG_ID) {
-    const status = id === LIVE_EVENTS_CATALOG_ID ? 'live' : 'upcoming';
-    items = (await safeEvents(status))
-      .filter((event) => !genre || normalizeText(eventCategory(event)) === normalizeText(genre))
-      .map((event) => eventMeta(event, status));
-  } else if (id === ALL_EVENTS_CATALOG_ID) {
-    items = (await safeEvents())
-      .filter((event) => !genre || normalizeText(eventCategory(event)) === normalizeText(genre))
-      .map((event) => eventMeta(event));
+  if (id === LIVE_EVENTS_CATALOG_ID) {
+    const guirepoEvents = await getGuiRepoEvents().catch((error) => { sourceLog('catalog-guirepo-events-error', { message: String(error.message || error).slice(0, 160) }); return []; });
+    const rank = { live: 0, upcoming: 1, finished: 2 };
+    const entries = guirepoEvents.map((event) => ({
+      event,
+      meta: eventMeta(event, eventStatus(event)),
+      source: 'GuiRepo'
+    }));
+    const seen = new Set();
+    items = entries
+      .filter(({ event, meta }) => {
+        const key = meta.id || `${event.title || event.name || ''}:${eventTimestamp(event) || ''}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return (!genre || (meta.genres || []).some((value) => normalizeText(value).includes(normalizeText(genre))) || normalizeText(eventCategory(event)).includes(normalizeText(genre)));
+      })
+      .map(({ event, meta }) => ({ meta, rank: rank[eventStatus(event)] ?? 3, time: eventTimestamp(event) || Number.MAX_SAFE_INTEGER }))
+      .sort((a, b) => a.rank - b.rank || a.time - b.time)
+      .map((entry) => entry.meta);
   } else {
     items = (await safeChannels())
       .filter((channel) => !genre || normalizeText(channel.category || channel.category_name || channel.genre) === normalizeText(genre))
       .map(channelMeta);
   }
+  const matchingItems = items
+    .filter((meta) => !search || normalizeText(`${meta.name} ${meta.description} ${(meta.genres || []).join(' ')}`).includes(search));
+  const filteredItems = id === CHANNEL_CATALOG_ID ? dedupeChannelCatalogMetas(matchingItems) : matchingItems;
+  if (id !== LIVE_EVENTS_CATALOG_ID) filteredItems.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
   return {
-    metas: items
-      .filter((meta) => !search || normalizeText(`${meta.name} ${meta.description} ${(meta.genres || []).join(' ')}`).includes(search))
-      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'))
+    metas: filteredItems
       // A API TV externa pode fornecer mais de 100 canais após a união de
       // `source=all`, `source=live` e Embed Canais. Não corte o catálogo
       // principal antes de o Stremio receber todos os canais disponíveis.
@@ -1681,7 +1973,29 @@ async function meta(type, id) {
   if (!item) return null;
   if (String(id).startsWith(EMBEDTV_EVENT_PREFIX)) return embedTvEventMeta(item);
   if (String(id).startsWith(EMBEDTV_CHANNEL_PREFIX)) return embedTvChannelMeta(item, await getEmbedTvEpg().catch(() => new Map()));
-  if (String(id).startsWith(GUIREPO_CHANNEL_PREFIX)) return channelMeta(item);
+  if (String(id).startsWith(GUIREPO_CHANNEL_PREFIX)) {
+    const key = normalizeText(item.name || item.title || '');
+    const [reiItem, embedItem] = await Promise.all([
+      safeChannels().then((items) => items.find((candidate) => normalizeText(candidate.name || candidate.title || '') === key)).catch(() => null),
+      getEmbedTvChannels().then((items) => items.find((candidate) => normalizeText(candidate.name || candidate.title || '') === key)).catch(() => null)
+    ]);
+    const merged = { ...item, ...(reiItem || {}), ...item };
+    const embedMeta = embedItem ? embedTvChannelMeta(embedItem, await getEmbedTvEpg().catch(() => new Map())) : null;
+    const metaValue = channelMeta({
+      ...merged,
+      preview: embedItem?.preview || embedItem?.preview_url || embedItem?.previewUrl || reiItem?.preview || reiItem?.preview_url || reiItem?.previewUrl || item.preview,
+      now_playing_title: reiItem?.now_playing_title || item.now_playing_title,
+      epg: reiItem?.epg || item.epg
+    });
+    if (embedMeta) {
+      metaValue.poster = embedMeta.poster || metaValue.poster;
+      metaValue.background = metaValue.poster;
+      metaValue.preview = embedMeta.preview || metaValue.preview;
+      metaValue.description = [...new Set(`${metaValue.description || ''}\n${embedMeta.description || ''}`.split('\n').map((line) => line.trim()).filter(Boolean))].join('\n');
+      metaValue.genres = [...new Set([...(metaValue.genres || []), ...(embedMeta.genres || [])])];
+    }
+    return metaValue;
+  }
   if (String(id).startsWith(GUIREPO_EVENT_PREFIX)) return eventMeta(item);
   return String(id).startsWith(EVENT_PREFIX) ? eventMeta(item) : channelMeta(item);
 }
@@ -2237,13 +2551,17 @@ function youtubeVideoId(value) {
 
 async function streams(type, id, refreshedEmbedTv = false, deadlineAt = null) {
   const isEmbedTvRequest = String(id).startsWith(EMBEDTV_CHANNEL_PREFIX) || String(id).startsWith(EMBEDTV_EVENT_PREFIX);
-  if (!isEmbedTvRequest) return streamsInternal(type, id, refreshedEmbedTv, null);
+  if (!isEmbedTvRequest) {
+    const result = await streamsInternal(type, id, refreshedEmbedTv, null);
+    return type === 'tv' ? dropBlockedReiStreams(result) : result;
+  }
   const requestDeadlineAt = Number(deadlineAt) || Date.now() + EMBEDTV_STREAM_DEADLINE_MS;
-  return withTimeout(
+  const result = await withTimeout(
     streamsInternal(type, id, refreshedEmbedTv, requestDeadlineAt),
     Math.max(1, requestDeadlineAt - Date.now()),
     { streams: [] }
   );
+  return dropBlockedReiStreams(result);
 }
 async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadlineAt = null) {
   if (String(id).startsWith(EVENT_PREFIX)) sourceLog('rei-event-stream-request-start', { id, type });
@@ -2253,7 +2571,56 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
     return { streams: [] };
   }
   if (String(id).startsWith(GUIREPO_CHANNEL_PREFIX) || String(id).startsWith(GUIREPO_EVENT_PREFIX)) {
-    return getGuiRepoStreams(item, String(id).startsWith(GUIREPO_EVENT_PREFIX));
+    const primary = await getGuiRepoStreams(item, String(id).startsWith(GUIREPO_EVENT_PREFIX));
+    if (String(id).startsWith(GUIREPO_EVENT_PREFIX)) return primary;
+    const key = channelMatchKey(item.name || item.title || '');
+    const [reiItem, embedItem] = await Promise.all([
+      safeChannels().then((items) => items.find((candidate) => channelMatchKey(candidate.name || candidate.title || '') === key)).catch(() => null),
+      getEmbedTvChannels().then((items) => items.find((candidate) => channelMatchKey(candidate.name || candidate.title || '') === key)).catch(() => null)
+    ]);
+    const aliases = [
+      reiItem ? channelId(reiItem) : '',
+      embedItem ? embedTvChannelId(embedItem) : ''
+    ].filter(Boolean);
+    const alternateResults = await Promise.all(aliases.map((alias) => streamsInternal(type, alias, refreshedEmbedTv, requestDeadlineAt).catch(() => ({ streams: [] }))));
+    const allStreams = [primary, ...alternateResults].flatMap((result) => Array.isArray(result?.streams) ? result.streams : []);
+    const providerName = (stream) => {
+      const text = `${stream?.name || ''} ${stream?.title || ''} ${stream?.url || ''}`;
+      if (/brflix/i.test(text)) return 'BrFlixTV';
+      if (/cdn4k/i.test(text)) return 'CDN4K';
+      if (/blackbr|blckbr/i.test(text)) return 'BlackBR';
+      if (/redecanais|rede\s*canais/i.test(text)) return 'Rede Canais';
+      if (/tv\s*(?:a|à)?\s*cabo|tvacabo/i.test(text)) return 'TV a Cabo';
+      if (/rei\s*dos\s*canais/i.test(text)) return 'Rei dos Canais';
+      if (/rei\s*dos\s*embeds|rei\s*emb|reidosembeds|livestream\.(?:pics|st)/i.test(text)) return 'Rei dos Embeds';
+      if (/embedtv|ebtv/i.test(text)) return 'EmbedTV';
+      if (/(?:embed|emb)\s*canais|playerembcanais|embedcanais/i.test(text)) return 'Embed Canais';
+      try { return new URL(stream?.url).hostname.replace(/^www\./, '') || 'TV ao vivo'; } catch { return 'TV ao vivo'; }
+    };
+    const clickedMeta = await meta(type, id).catch(() => null);
+    const epgLines = String(clickedMeta?.description || '').split('\n').filter((line) => /^Agora •|^Próximo •/.test(line));
+    const unique = [];
+    const seenUrls = new Set();
+    const seenDuplicateProviders = new Set();
+    let keptEmbedTv = false;
+    for (const stream of allStreams) {
+      const provider = providerName(stream);
+      if (isExcludedStreamSource(stream)) continue;
+      if (provider === 'EmbedTV' && keptEmbedTv) continue;
+      const urlKey = String(stream.url || stream.ytId || '');
+      if (urlKey && seenUrls.has(urlKey)) continue;
+      const duplicateKey = duplicateChannelPlayerKey(stream);
+      if (duplicateKey && seenDuplicateProviders.has(duplicateKey)) continue;
+      if (urlKey) seenUrls.add(urlKey);
+      if (duplicateKey) seenDuplicateProviders.add(duplicateKey);
+      if (provider === 'EmbedTV') keptEmbedTv = true;
+      unique.push({
+        ...stream,
+        name: `📺 ${String(stream.name || provider).replace(/^📺\s*/, '').replace(/\bRei\s*Emb(?:eds)?\b/gi, 'Rei dos Embeds')}`,
+        title: ['IracemaTV', ...epgLines, `Provedor • ${provider}`, 'Ao vivo'].join('\n')
+      });
+    }
+    return { streams: unique };
   }
   if (String(id).startsWith(EVENT_PREFIX)) sourceLog('rei-event-stream-item-loaded', { id, type, title: item.title || item.name || '', source: item.source_name || '' });
   const key = String(item.id || item.slug || item.name || item.title || '');
@@ -2503,9 +2870,9 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
       }
     }
     sourceLog('rei-event-capture-start', { id, candidates: candidates.length, timeoutMs: EVENT_CAPTURE_TIMEOUT_MS });
-    const alternatives = prioritizeEmbedCanais(
+      const alternatives = prioritizeEmbedCanais(
       (await withTimeout(captureAllPlaybackOptions(item, id, EVENT_CAPTURE_TIMEOUT_MS), EVENT_CAPTURE_TIMEOUT_MS + 250, []))
-        .filter((option) => !option.isEmbed && isDirectPlaybackUrl(option.url) && !/rei\s*emb.*mirror\s*2/i.test(String(option.label || '')))
+        .filter((option) => !isExcludedStreamSource(option) && !option.isEmbed && isDirectPlaybackUrl(option.url) && !/rei\s*emb.*mirror\s*2/i.test(String(option.label || '')))
     );
     sourceLog('rei-event-capture-finished', { id, directCount: alternatives.length });
     if (alternatives.length) {
@@ -2563,34 +2930,44 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
         const apiStreams = toArrayPayload(apiPayload) || [];
         apiProviderOptions = apiStreams.filter((value) => {
           const url = value?.url || value?.stream_url || value?.hls_url;
-          return /^https?:\/\//i.test(String(url || '')) && (isDirectPlaybackUrl(url) || value?.type === 'hls' || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(url)));
-        }).map((value) => ({
+          return !isExcludedStreamSource(value) && /^https?:\/\//i.test(String(url || '')) && (isDirectPlaybackUrl(url) || value?.type === 'hls' || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(url)));
+        }).map((value) => {
+          const headers = value.headers && typeof value.headers === 'object' && !Array.isArray(value.headers) ? value.headers : {};
+          const referer = value.referer || value.referrer || headers.Referer || headers.referer || '';
+          return {
           url: value.url || value.stream_url || value.hls_url,
-          referer: value.referer || value.referrer || '',
-          origin: originOf(value.referer || value.referrer || ''),
-          userAgent: DEFAULT_UA,
-          label: String(value.label || value.provider || 'TV')
+          headers,
+          referer,
+          origin: headers.Origin || headers.origin || originOf(referer),
+          userAgent: headers['User-Agent'] || headers['user-agent'] || DEFAULT_UA,
+          label: String(/rede[\s._-]*canais|redecanais/i.test([value.label, value.provider, value.sourceName, value.source_name, value.source, value.name].filter(Boolean).join(' '))
+            ? 'RedeCanais'
+            : /tv\s*(?:a|à)?\s*cabo|tvacabo/i.test([value.label, value.provider, value.sourceName, value.source_name, value.source, value.name].filter(Boolean).join(' '))
+              ? 'TV a Cabo'
+              : value.label || value.provider || value.sourceName || value.source_name || value.source || String(value.name || 'TV').split(/\s*[•|]\s*/)[0])
             .replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim()
-            .replace(/Rei dos Embeds|Rei Emb/i, 'Rei dos Canais'),
+            .replace(/Rei dos Embeds|Rei Emb/i, 'Rei dos Embeds'),
           isEmbed: false
-        }));
+        }; });
       } catch (error) {
         sourceLog('api-provider-streams-error', { id, message: error.message });
       }
     }
     // O cliente precisa de mídia direta; páginas HTML do Rei não são streams.
-    const alternatives = [...captured, ...apiProviderOptions].filter((option) => !option.isEmbed && (isDirectPlaybackUrl(option.url) || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(option.url))) && !/rei\s*emb.*mirror\s*2/i.test(String(option.label || '')));
-    const playbackOptions = prioritizeEmbedCanais(alternatives);
+    const alternatives = [...captured, ...apiProviderOptions].filter((option) => !isExcludedStreamSource(option) && !option.isEmbed && (isDirectPlaybackUrl(option.url) || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(option.url))) && !/rei\s*emb.*mirror\s*2/i.test(String(option.label || '')));
+    const playbackOptions = dedupeDuplicateChannelPlayers(prioritizeEmbedCanais(alternatives));
     if (playbackOptions.length) {
       const streams = playbackOptions.map((option, index) => {
         const request = {
-          'User-Agent': option.userAgent || DEFAULT_UA,
-          Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*'
+          ...(option.headers && typeof option.headers === 'object' ? option.headers : {}),
+          'User-Agent': option.userAgent || option.headers?.['User-Agent'] || option.headers?.['user-agent'] || DEFAULT_UA,
+          Accept: option.headers?.Accept || option.headers?.accept || 'application/vnd.apple.mpegurl, application/x-mpegURL, */*'
         };
         if (option.referer) request.Referer = option.referer;
         const origin = option.origin || originOf(option.referer);
         if (origin) request.Origin = origin;
-        const label = option.label || `Opção ${index + 1}`;
+        const label = String(option.label || `Opção ${index + 1}`)
+          .replace(/\bRei\s*Emb(?:eds)?\b/gi, 'Rei dos Embeds');
         const convertedUrl = reiProxyUrl(option);
         sourceLog('live-playback-stream-selected', {
           id, label, capturedUrl: option.url, returnedUrl: convertedUrl || option.url,
@@ -2611,10 +2988,10 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
     }
   }
   const registered = verifiedStreams[key] || verifiedStreams[slug(key)];
-  const direct = registered && isDirectPlaybackUrl(registered.url)
+  const direct = registered && !isExcludedStreamSource(registered) && isDirectPlaybackUrl(registered.url)
     ? registered
     : await withTimeout(captureM3u8(item, id), CAPTURE_TIMEOUT_MS, null);
-  if (direct && isDirectPlaybackUrl(direct.url)) {
+  if (direct && !isExcludedStreamSource(direct) && isDirectPlaybackUrl(direct.url)) {
     const request = { 'User-Agent': direct.userAgent || DEFAULT_UA };
     if (direct.referer) request.Referer = direct.referer;
     const origin = direct.origin || originOf(direct.referer);
@@ -2691,7 +3068,7 @@ async function health() {
   }
   return {
     api: API_BASE,
-    catalogs: [CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, UPCOMING_EVENTS_CATALOG_ID, ALL_EVENTS_CATALOG_ID, GUIREPO_CHANNEL_CATALOG_ID, GUIREPO_EVENTS_CATALOG_ID],
+    catalogs: [CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, GUIREPO_CHANNEL_CATALOG_ID, GUIREPO_EVENTS_CATALOG_ID],
     guirepo: {
       channelCount: cache.guirepo.channels.data?.length || 0,
       eventCount: cache.guirepo.events.data?.length || 0,
@@ -2703,7 +3080,7 @@ async function health() {
     upcomingEventCount: upcoming.length,
     eventStatusCounts,
     eventDiagnosis: events.length && !live.length && !upcoming.length
-      ? 'A API retornou eventos, mas nenhum está marcado como ao vivo ou futuro; confira o catálogo Todos os Eventos e o status da fonte.'
+      ? 'A API retornou eventos, mas nenhum está marcado como ao vivo ou futuro; confira o catálogo Eventos esportivos e o status da fonte.'
       : null,
     registeredStreamIds: Object.keys(verifiedStreams),
     dynamicallyCapturedStreamCount: [...cache.resolved.values()].filter((item) => item.value).length,
@@ -2711,9 +3088,9 @@ async function health() {
   };
 }
   return {
-  CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, UPCOMING_EVENTS_CATALOG_ID, ALL_EVENTS_CATALOG_ID, EMBEDTV_CHANNEL_CATALOG_ID, EMBEDTV_EVENTS_CATALOG_ID,
+  CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, EMBEDTV_CHANNEL_CATALOG_ID, EMBEDTV_EVENTS_CATALOG_ID,
   CHANNEL_PREFIX, EVENT_PREFIX, EMBEDTV_CHANNEL_PREFIX, EMBEDTV_EVENT_PREFIX, GUIREPO_CHANNEL_PREFIX, GUIREPO_EVENT_PREFIX, handlesCatalog, catalog, meta, streams, health,
-  _test: { embedTvApiBase: EMBEDTV_API_BASE, embedTvFallbackBase: EMBEDTV_FALLBACK_BASE, embedTvApiTimeoutMs: EMBEDTV_API_TIMEOUT_MS, embedCanaisTimeoutMs: EMBED_CANAIS_TIMEOUT_MS, pageTimeoutMs: PAGE_TIMEOUT_MS, captureTimeoutMs: CAPTURE_TIMEOUT_MS, eventCaptureTimeoutMs: EVENT_CAPTURE_TIMEOUT_MS, normalizeText, slug, channelId, eventId, eventStatus, isDirectM3u8, isEmbedTvHlsSourceUrl, isDirectPlaybackUrl, embedTvLocalDirectUrlFor, embedTvMainCatalogJsonFallback, youtubeVideoId, safePageUrl, originOf, toArrayPayload, extractM3u8Urls, extractReiM3u8Urls, extractPageLinks, isPublicIp, streamCandidates, captureCandidatePlayback, captureAllPlaybackOptions, eventPlayerPageStreams, reiProxyUrl, addGloboAlternates, getChannels, getEvents, getEmbedCanaisChannels, getEmbedTvChannels, getEmbedTvEvents, getEmbedTvEpg, captureGloboPlaybackOptions, GLOBO_FALLBACK_CHANNELS }
+  _test: { embedTvApiBase: EMBEDTV_API_BASE, embedTvFallbackBase: EMBEDTV_FALLBACK_BASE, embedTvApiTimeoutMs: EMBEDTV_API_TIMEOUT_MS, embedCanaisTimeoutMs: EMBED_CANAIS_TIMEOUT_MS, pageTimeoutMs: PAGE_TIMEOUT_MS, captureTimeoutMs: CAPTURE_TIMEOUT_MS, eventCaptureTimeoutMs: EVENT_CAPTURE_TIMEOUT_MS, normalizeText, slug, channelId, eventId, eventStatus, isDirectM3u8, isEmbedTvHlsSourceUrl, isDirectPlaybackUrl, embedTvLocalDirectUrlFor, embedTvMainCatalogJsonFallback, youtubeVideoId, safePageUrl, originOf, toArrayPayload, extractM3u8Urls, extractReiM3u8Urls, extractPageLinks, isPublicIp, streamCandidates, captureCandidatePlayback, captureAllPlaybackOptions, eventPlayerPageStreams, reiProxyUrl, addGloboAlternates, getChannels, getEvents, getEmbedCanaisChannels, getEmbedTvChannels, getEmbedTvEvents, getEmbedTvEpg, getGuiRepoEvents, captureGloboPlaybackOptions, GLOBO_FALLBACK_CHANNELS }
 };
 })();
 
@@ -4611,7 +4988,7 @@ const CACHE_TTL_MS = Number(
 
 const M3U_TIMEOUT_MS = Math.min(positiveEnvNumber('M3U_TIMEOUT_MS', 25000, 25000), 25000);
 const M3U_SOURCE_TIMEOUT_MS = Math.min(positiveEnvNumber('M3U_SOURCE_TIMEOUT_MS', 25000, 25000), 25000);
-const M3U_SOURCE_BODY_TIMEOUT_MS = Math.min(positiveEnvNumber('M3U_SOURCE_BODY_TIMEOUT_MS', 120000, 120000), 120000);
+const M3U_SOURCE_BODY_TIMEOUT_MS = Math.min(positiveEnvNumber('M3U_SOURCE_BODY_TIMEOUT_MS', 120000, 120000), 900000);
 const DIRECT_PROVIDER_API_TIMEOUT_MS = Math.min(positiveEnvNumber('DIRECT_PROVIDER_API_TIMEOUT_MS', 25000, 25000), 25000);
 
 // Limite por resposta e por varredura do catálogo. Mantém a primeira resposta rápida.
@@ -5244,7 +5621,7 @@ async function xtreamMultiSourceTvCatalog(extra = {}, sourceList = XTREAM_SOURCE
         id,
         type: 'tv',
         name: item.name || 'Canal',
-        poster: item.stream_icon || item.cover || item.logo || item.channel_logo,
+        poster: item.preview || item.preview_url || item.previewUrl || item.stream_icon || item.cover || item.logo || item.channel_logo,
         posterShape: 'landscape',
         description: channelDescription(item.name, programme ? [programme] : []),
         genres: [category]
@@ -5302,6 +5679,7 @@ async function xtreamCatalog(type, extra = {}, sourceOverride = null) {
       stream_id: item.stream_id || (type === 'movie' || type === 'tv' ? item.id : undefined),
       series_id: item.series_id || (type === 'series' ? item.id : undefined),
       stream_icon: item.image || item.stream_icon,
+      preview: item.preview || item.preview_url || item.previewUrl || item.image || item.stream_icon || '',
       cover: item.image || item.cover,
       category_name: item.categoryName || item.category_name || '',
       releaseDate: item.year || item.releaseDate,
@@ -5623,24 +6001,62 @@ async function ensureEpg() {
   return epgCache.loading;
 }
 
-function epgForEntry(entry) {
+function epgChannelKey(value) {
+  return normalizeMatch(String(value || '').replace(/²/g, '2')
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+    .replace(/\b(?:8k|4320p|4k|2160p|uhd|qhd|1440p|2k|full[ ._-]?hd|fhd2?|1080p|720p|hd2?|576p|480p|sd|auto|h\.?265|hevc|h\.?264|avc|hdr10\+?|hdr|legendad[oa]?|leg|dublado|dub)\b/gi, ' '))
+    .replace(/^(?:tv|canal|canais|rede)\s+/, '')
+    .replace(/\s+/g, ' ').trim();
+}
+
+function epgProgrammeIsCurrent(programme, now = Date.now()) {
+  const start = xmltvTime(programme?.start);
+  const stop = xmltvTime(programme?.stop);
+  return Boolean(start && start <= now && (!stop || now < stop));
+}
+
+function epgAvailableProgrammes(programmes, now = Date.now()) {
+  return (Array.isArray(programmes) ? programmes : [])
+    .filter((programme) => xmltvTime(programme?.stop || programme?.start) >= now)
+    .sort((a, b) => xmltvTime(a.start) - xmltvTime(b.start));
+}
+
+function epgChannelMatchScore(left, right) {
+  const a = epgChannelKey(left);
+  const b = epgChannelKey(right);
+  if (!a || !b) return 0;
+  if (a === b) return 100;
+  const aTokens = a.split(' ').filter(Boolean);
+  const bTokens = b.split(' ').filter(Boolean);
+  if (Math.min(aTokens.length, bTokens.length) < 2) return 0;
+  const smaller = aTokens.length <= bTokens.length ? aTokens : bTokens;
+  const larger = new Set(aTokens.length <= bTokens.length ? bTokens : aTokens);
+  if (smaller.every((token) => larger.has(token))) return 70 + smaller.length / Math.max(aTokens.length, bTokens.length) * 20;
+  return 0;
+}
+
+function epgProgrammesForEntry(entry) {
+  const now = Date.now();
   const id = String(entry?.tvgId || entry?.epg_channel_id || entry?.epg_channel || '').trim();
-  const name = normalizeMatch(entry?.title || entry?.name || '');
-  let programme = id ? epgCache.programmes.get(id) : undefined;
-  const keys = [normalizeMatch(id), name].filter((value) => value.length >= 5);
-  if (!programme && keys.length) {
-    for (const [channelId, channelName] of epgCache.channels) {
-      const channelKey = normalizeMatch(channelName);
-      if (keys.some((key) => channelKey === key || channelKey.includes(key) || key.includes(channelKey))) {
-        const candidate = epgCache.programmes.get(channelId);
-        if (candidate?.length) {
-          programme = candidate;
-          break;
-        }
-      }
-    }
+  const direct = epgAvailableProgrammes(id ? epgCache.programmes.get(id) : undefined, now);
+  if (direct.length) return direct;
+
+  const names = [entry?.title, entry?.originalTitle, entry?.name, entry?.tvgId,
+    entry?.epg_channel_id, entry?.epg_channel].filter(Boolean);
+  const matches = [];
+  for (const [channelId, channelName] of epgCache.channels) {
+    const score = Math.max(0, ...names.map((name) => epgChannelMatchScore(name, channelName)));
+    if (!score) continue;
+    const programmes = epgAvailableProgrammes(epgCache.programmes.get(channelId), now);
+    if (programmes.length) matches.push({ score, programmes, current: programmes.some((item) => epgProgrammeIsCurrent(item, now)) });
   }
-  return currentEpgProgramme(programme);
+  matches.sort((a, b) => b.score - a.score || Number(b.current) - Number(a.current) ||
+    xmltvTime(a.programmes[0]?.start) - xmltvTime(b.programmes[0]?.start));
+  return matches[0]?.programmes || [];
+}
+
+function epgForEntry(entry) {
+  return currentEpgProgramme(epgProgrammesForEntry(entry));
 }
 
 function currentEpgProgramme(programmes) {
@@ -5664,36 +6080,19 @@ function epgDescription(programmes) {
 
 function channelDescription(name, programmes = []) {
   const items = Array.isArray(programmes) ? programmes.filter((item) => item?.title) : [];
+  const now = Date.now();
+  const current = items.find((item) => epgProgrammeIsCurrent(item, now));
+  const next = items.find((item) => xmltvTime(item.start) > now);
   return [
     String(name || 'Canal').trim(),
     'Programação:',
-    `Agora: ${items[0]?.title || 'Não disponível'}`,
-    `Próximo: ${items[1]?.title || 'Não disponível'}`
+    `Agora: ${current?.title || 'Não disponível'}`,
+    `Próximo: ${next?.title || 'Não disponível'}`
   ].join('\n');
 }
 
 function epgScheduleForEntry(entry) {
-  const id = String(entry?.tvgId || entry?.epg_channel_id || entry?.epg_channel || '').trim();
-  const name = normalizeMatch(entry?.title || entry?.name || '');
-  let programmes = id ? epgCache.programmes.get(id) : undefined;
-  const keys = [normalizeMatch(id), name].filter((value) => value.length >= 5);
-  if (!programmes?.length && keys.length) {
-    for (const [channelId, channelName] of epgCache.channels) {
-      const channelKey = normalizeMatch(channelName);
-      if (keys.some((key) => channelKey === key || channelKey.includes(key) || key.includes(channelKey))) {
-        programmes = epgCache.programmes.get(channelId);
-        if (programmes?.length) break;
-      }
-    }
-  }
-  const now = Date.now();
-  const schedule = (Array.isArray(programmes) ? programmes : programmes ? [programmes] : [])
-    .filter((programme) => xmltvTime(programme.stop || programme.start) >= now)
-    .sort((a, b) => xmltvTime(a.start) - xmltvTime(b.start))
-    .slice(0, 3);
-  if (schedule.length) return schedule;
-  const current = epgForEntry(entry);
-  return current ? [current] : [];
+  return epgProgrammesForEntry(entry).slice(0, 3);
 }
 
 async function fetchTmdbJson(url) {
@@ -6610,13 +7009,27 @@ function playlistTitle(title, attrs = {}) {
 }
 
 function channelDisplayTitle(title, tvgName = '') {
-  const base = String(title || '').replace(/\s+/g, ' ').trim() || 'Sem título';
+  const raw = String(title || '').replace(/\s+/g, ' ').trim() || 'Sem título';
   const source = String(tvgName || '').replace(/\s+/g, ' ').trim();
-  if (!isHumanTitle(source)) return base;
-  const markers = source.match(/\b(?:8K|4K|UHD|FHD|Full[ ._-]?HD|HD|SD)\b/gi) || [];
-  const marker = [...new Set(markers.map((value) => value.toUpperCase()))].join(' ');
-  if (!marker || new RegExp(`\\b(?:${marker.replace(/\s+/g, '|')})\\b`, 'i').test(base)) return base;
-  return `${base} ${marker}`.trim();
+  const qualityText = `${raw} ${isHumanTitle(source) ? source : ''}`.replace(/²/g, '2');
+  const quality = /\b(?:8k|4320p)\b/i.test(qualityText) ? '8K'
+    : /\b(?:4k|2160p|uhd)\b/i.test(qualityText) ? '4K'
+      : /\b(?:qhd|1440p|2k)\b/i.test(qualityText) ? 'QHD'
+        : /\b(?:full[ ._-]?hd|fhd2?|1080p)\b/i.test(qualityText) ? 'FULL HD'
+          : /\b(?:720p|hd2?)\b/i.test(qualityText) ? 'HD'
+            : /\b(?:576p|480p|sd)\b/i.test(qualityText) ? 'SD' : 'Auto';
+  const hdr = /\bhdr10\+?\b/i.test(qualityText) ? 'HDR10+' : /\bhdr\b/i.test(qualityText) ? 'HDR' : '';
+  const dolbyVision = /\bdolby[ ._-]?vision\b|\bdv\b/i.test(qualityText) ? 'DV' : '';
+  const codec = /\b(?:h\.?265|hevc)\b/i.test(qualityText) ? 'H.265'
+    : /\b(?:h\.?264|avc)\b/i.test(qualityText) ? 'H.264' : '';
+  const language = /\b(?:legendad[oa]?|leg)\b/i.test(qualityText) ? 'Legendado'
+    : /\b(?:dublado|dub)\b/i.test(qualityText) ? 'Dublado' : '';
+  const base = raw.replace(/\s*[•|·]\s*auto$/i, '').replace(/²/g, '2')
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+    .replace(/\b(?:8k|4320p|4k|2160p|uhd|qhd|1440p|2k|full[ ._-]?hd|fhd2?|1080p|720p|hd2?|576p|480p|sd|h\.?265|hevc|h\.?264|avc|dolby[ ._-]?vision|dv|hdr10\+?|hdr|legendad[oa]?|leg|dublado|dub)\b/gi, ' ')
+    .replace(/[|•·]+/g, ' ').replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim() || raw;
+  const details = [quality, hdr, dolbyVision, codec, language].filter(Boolean);
+  return `${base} • ${details.join(' • ')}`;
 }
 
 function titleVariants(value = '', type = '') {
@@ -7191,6 +7604,9 @@ function createBackpressuredWriter(output) {
 }
 
 async function loadPlaylistToDisk(testOptions = null) {
+  function maskM3uCredentials(value) {
+    return String(value || '').replace(/([?&](?:username|password)=)[^&]+/gi, '$1***');
+  }
   const options = testOptions && typeof testOptions === 'object' ? testOptions : {};
   const cacheFile = options.cacheFile || CACHE_FILE;
   const configuredSources = Array.isArray(options.sources) ? options.sources : M3U_SOURCES;
@@ -7226,17 +7642,18 @@ async function loadPlaylistToDisk(testOptions = null) {
         const remainingMs = sourceDeadline - Date.now();
         if (remainingMs <= 0) break;
         attempts += 1;
-        sourceLog('m3u-source-attempt', { source: source.name, url, attempt: index + 1, timeoutMs: remainingMs });
+        const maskedUrl = maskM3uCredentials(url);
+        sourceLog('m3u-source-attempt', { source: source.name, url: maskedUrl, attempt: index + 1, timeoutMs: remainingMs });
         try {
           response = await downloadM3U(url, remainingMs);
           selectedUrl = url;
           sourceLog('m3u-source-connected', {
-            source: source.name, url, httpStatus: response.status || 200,
+            source: source.name, url: maskedUrl, httpStatus: response.status || 200,
             elapsedMs: Date.now() - sourceStartedAt, attempt: index + 1
           });
           break;
         } catch (error) {
-          const detail = { source: source.name, url, attempt: index + 1, message: error.message };
+          const detail = { source: source.name, url: maskedUrl, attempt: index + 1, message: String(error.message || error).replace(String(url), maskedUrl) };
           errors.push(detail);
           sourceLog('m3u-source-error', { ...detail, elapsedMs: Date.now() - sourceStartedAt, timeoutHit: Date.now() >= sourceDeadline });
         }
@@ -7618,14 +8035,15 @@ function seriesCatalogMeta(series) {
 }
 
 function tvMeta(entry) {
-  const programme = epgForEntry(entry);
+  const title = channelDisplayTitle(entry.title, entry.originalTitle || entry.name || '');
+  const schedule = epgScheduleForEntry(entry);
   return {
     id: entry.id,
     type: 'tv',
-    name: entry.title,
+    name: title,
     poster: entry.logo || entry.stream_icon || entry.cover,
     posterShape: 'landscape',
-    description: channelDescription(entry.title, programme ? [programme] : []),
+    description: channelDescription(title, schedule),
     genres: [entry.group]
   };
 }
@@ -7808,17 +8226,17 @@ function streamFor(entry, context = [], index = 0) {
   const audio = audioFor(entry);
   const server = entry.provider === 'Xtream' ? serverLabel(entry.xtreamSource) : `🖥️ Servidor: ${friendlyServerName(source)}`;
   const schedule = entry.type === 'tv' ? epgScheduleForEntry(entry).slice(0, 2) : [];
-  const current = currentEpgProgramme(schedule);
-  const scheduleLines = schedule.map((programme, position) => {
-    const prefix = position === 0 && current?.title === programme.title ? '▶️ Agora' : '⏭️ Próximo';
+  const scheduleLines = schedule.map((programme) => {
+    const prefix = epgProgrammeIsCurrent(programme) ? '▶️ Agora' : '⏭️ Próximo';
     return `${prefix}: ${programme.title}`;
   });
+  const channelName = entry.type === 'tv' ? livePlayerChannelName(entry) : '';
   const genreValue = Array.isArray(entry.genre)
     ? entry.genre.map((genre) => typeof genre === 'string' ? genre : genre?.name).filter(Boolean).join(' • ')
     : String(entry.genre || '').trim();
   const episode = entry.type === 'series' ? episodeLabel(entry) : '';
   const titleLines = [
-    `🎬 Título: ${streamDisplayTitle(entry)}`,
+    entry.type === 'tv' ? `🎬 Título: ${channelName}` : `🎬 Título: ${streamDisplayTitle(entry)}`,
     genreValue ? `🎭 Gênero: ${genreValue}` : '',
     episode ? `🎞️ Episódio: ${episode}` : '',
     `📡 Qualidade: ${quality}`,
@@ -7828,7 +8246,9 @@ function streamFor(entry, context = [], index = 0) {
   ].filter(Boolean);
 
   return {
-    name: iracemaflixStreamName(quality, source),
+    name: entry.type === 'tv'
+      ? livePlayerStreamName(entry, source)
+      : iracemaflixStreamName(quality, source),
 
     sourceName: source,
 
@@ -7970,6 +8390,174 @@ function streamsForEntries(entries) {
     .map((entry, index) => streamFor(entry, unique, index));
 }
 
+const m3uLiveProviderCache = new Map();
+const m3uLiveProviderProbeCache = new Map();
+
+function m3uLiveChannelKey(value) {
+  return String(value || '')
+    .replace(/\+/g, ' plus ')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\b(?:full\s*hd|uhd|4k|fhd|hd|sd|auto|h265|h264|hevc|1080p|720p|50fps|60fps|dublado|legendado)\b/gi, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim().replace(/\s+/g, ' ');
+}
+
+function m3uLiveProviderKey(value) {
+  const text = [value?.name, value?.title, value?.label, value?.provider, value?.source, value?.sourceId, value?.sourceName].filter(Boolean).join(' ').toLowerCase();
+  if (/rede[\s._-]*canais|redecanais/.test(text)) return 'redecanais';
+  if (/tv\s*(?:a|à)?\s*cabo|tvacabo/.test(text)) return 'tvacabo';
+  if (/cdn4k/.test(text)) return 'cdn4k';
+  if (/blackbr|blckbr/.test(text)) return 'blackbr';
+  if (/lotlot|(?:^|\W)lot(?:\W|$)/.test(text)) return 'lot';
+  if (/teleflix/.test(text)) return 'teleflix';
+  return '';
+}
+
+async function m3uLiveProviderMediaIsPlayable(url, headers = {}) {
+  const cached = m3uLiveProviderProbeCache.get(url);
+  if (cached && Date.now() - cached.at < 30_000) return cached.ok;
+  let ok = false;
+  try {
+    const response = await fetch(url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+      headers: {
+        ...headers,
+        'User-Agent': headers['User-Agent'] || headers['user-agent'] || USER_AGENT,
+        Accept: 'application/vnd.apple.mpegurl, application/dash+xml, video/*, application/octet-stream, */*',
+        Range: 'bytes=0-1023'
+      }
+    });
+    if (response.ok || response.status === 206) {
+      const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+      const pathname = (() => { try { return new URL(url).pathname.toLowerCase(); } catch { return ''; } })();
+      const reader = response.body?.getReader();
+      let bytes = Buffer.alloc(0);
+      if (reader) {
+        try {
+          const part = await reader.read();
+          if (part.value) bytes = Buffer.from(part.value);
+        } finally {
+          await reader.cancel().catch(() => {});
+        }
+      }
+      const text = bytes.toString('utf8').replace(/^\uFEFF/, '').trimStart();
+      if (/\.m3u8(?:$|[?#])/.test(pathname)) ok = /mpegurl/.test(contentType) || /^#EXTM3U/i.test(text);
+      else if (/\.mpd(?:$|[?#])/.test(pathname)) ok = /dash\+xml/.test(contentType) || /^<MPD(?:\s|>)/i.test(text);
+      else if (/\.(?:mp4|m4v)(?:$|[?#])/.test(pathname)) ok = /video\/(?:mp4|x-m4v)/.test(contentType) || bytes.toString('latin1', 4, 8) === 'ftyp';
+      else if (/\.ts(?:$|[?#])/.test(pathname)) ok = /video\/(?:mp2t|mpg|mpeg)/.test(contentType) || (bytes.length >= 189 && bytes[0] === 0x47 && bytes[188] === 0x47);
+    }
+    await response.body?.cancel().catch(() => {});
+  } catch { ok = false; }
+  m3uLiveProviderProbeCache.set(url, { ok, at: Date.now() });
+  return ok;
+}
+
+async function m3uLiveProviderStreams(entry) {
+  const apiBase = String(CONFIG.TV_API_BASE || CONFIG.LIVE_TV_API_BASE || '').replace(/\/+$/, '');
+  if (!apiBase || !entry) return [];
+  const wanted = m3uLiveChannelKey(entry.title || entry.originalTitle);
+  if (!wanted) return [];
+  const channels = await withTimeout(LiveTv._test.getChannels().catch(() => []), 12_000, []);
+  const matches = (Array.isArray(channels) ? channels : []).filter((channel) =>
+    !channel?.__guirepo
+    && !String(channel?.id || '').startsWith('guirepo-')
+    && !/^embedtv$/i.test(String(channel?.source || ''))
+    && m3uLiveChannelKey(channel?.name || channel?.title) === wanted
+  );
+  const channel = matches.find((item) => /live|rei/i.test(`${item.source || ''} ${item.source_name || ''}`) || Array.isArray(item.providerSources)) || matches[0];
+  const apiId = String(channel?.id || '').replace(/^iracematv_channel_/, '').trim();
+  if (!apiId) return [];
+  const cached = m3uLiveProviderCache.get(apiId);
+  if (cached && Date.now() - cached.at < 30_000) return cached.streams;
+
+  const streams = await (async () => {
+    try {
+      const response = await fetch(`${apiBase}/channels/${encodeURIComponent(apiId)}/streams`, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(9000),
+        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT }
+      });
+      if (!response.ok) return [];
+      const payload = await response.json().catch(() => null);
+      const records = Array.isArray(payload) ? payload : [payload?.items, payload?.streams, payload?.results, payload?.data].find(Array.isArray) || [];
+      const candidates = records.map((record) => {
+        const provider = m3uLiveProviderKey(record);
+        const url = String(record?.url || record?.stream_url || record?.hls_url || '').trim();
+        const headers = record?.headers && typeof record.headers === 'object' && !Array.isArray(record.headers) ? record.headers : {};
+        const referer = record?.referer || record?.referrer || headers.Referer || headers.referer || '';
+        return { record, provider, url, headers, referer };
+      }).filter((item) => item.provider && /^https?:\/\//i.test(item.url) && /\.(?:m3u8|mpd|ts|mp4|m4v)(?:$|[?#])/i.test(item.url));
+      sourceLog('m3u-live-provider-api-response', {
+        channel: apiId,
+        records: records.length,
+        playableCandidates: candidates.length,
+        recognizedProviders: [...new Set(candidates.map((item) => item.provider))],
+        ignoredRecords: records.length - candidates.length
+      });
+      const providers = [...new Set(candidates.map((item) => item.provider))];
+      const checked = (await Promise.all(providers.map(async (provider) => {
+        for (const item of candidates.filter((candidate) => candidate.provider === provider)) {
+          const playable = await m3uLiveProviderMediaIsPlayable(item.url, {
+            ...item.headers,
+            ...(item.referer ? { Referer: item.referer } : {})
+          });
+          if (playable) return { ...item, playable: true };
+        }
+        return null;
+      }))).filter(Boolean);
+      const seenProviders = new Set();
+      const result = [];
+      for (const item of checked) {
+        if (!item.playable || seenProviders.has(item.provider)) continue;
+        seenProviders.add(item.provider);
+        const providerName = item.provider === 'lot' ? 'Lot'
+          : item.provider === 'cdn4k' ? 'CDN4K'
+            : item.provider === 'blackbr' ? 'BlackBR'
+              : item.provider === 'redecanais' ? 'RedeCanais'
+                : item.provider === 'tvacabo' ? 'TV a Cabo' : 'Teleflix';
+        const rawName = String(item.record.name || item.record.label || entry.title || '').split(/\s*[•|]\s*/).pop().trim();
+        const request = {
+          ...item.headers,
+          'User-Agent': item.headers['User-Agent'] || item.headers['user-agent'] || USER_AGENT,
+          Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, video/*, */*'
+        };
+        if (item.referer) request.Referer = item.referer;
+        const origin = item.headers.Origin || item.headers.origin || (() => { try { return item.referer ? new URL(item.referer).origin : ''; } catch { return ''; } })();
+        if (origin) request.Origin = origin;
+        const type = /\.m3u8(?:$|[?#])/i.test(item.url) ? 'hls' : /\.mpd(?:$|[?#])/i.test(item.url) ? 'dash' : undefined;
+        const displayEntry = { ...entry, title: rawName || entry.title, originalTitle: rawName || entry.originalTitle };
+        const channelName = livePlayerChannelName(displayEntry);
+        const quality = qualityLabelFor(displayEntry);
+        const genreValue = Array.isArray(displayEntry.genre)
+          ? displayEntry.genre.map((genre) => typeof genre === 'string' ? genre : genre?.name).filter(Boolean).join(' • ')
+          : String(displayEntry.genre || '').trim();
+        const scheduleLines = epgScheduleForEntry(entry).slice(0, 2).map((programme) =>
+          `${epgProgrammeIsCurrent(programme) ? '▶️ Agora' : '⏭️ Próximo'}: ${programme.title}`
+        );
+        result.push({
+          name: livePlayerStreamName(displayEntry, providerName),
+          title: [
+            `🎬 Título: ${channelName}`,
+            genreValue ? `🎭 Gênero: ${genreValue}` : '',
+            `📡 Qualidade: ${quality}`,
+            `🔊 Áudio: ${audioFor(displayEntry)}`,
+            `🖥️ Servidor: ${providerName}`,
+            ...scheduleLines
+          ].filter(Boolean).join('\n'),
+          url: item.url,
+          ...(type ? { type } : {}),
+          behaviorHints: { notWebReady: true, proxyHeaders: { request } }
+        });
+      }
+      return result;
+    } catch { return []; }
+  })();
+  m3uLiveProviderCache.set(apiId, { at: Date.now(), streams });
+  return streams;
+}
+
 const baseManifest =
   require('./manifest.json');
 
@@ -8054,6 +8642,13 @@ function streamDisplayTitle(entry) {
   return `${base} ${episode}`;
 }
 
+function livePlayerChannelName(entry) {
+  const raw = String(entry?.originalTitle || entry?.title || entry?.name || 'Canal').trim();
+  const displayTitle = channelDisplayTitle(raw, entry?.group || '');
+  const channelName = displayTitle.split(/\s+•\s+/)[0].trim();
+  return channelName || raw || 'Canal';
+}
+
 function isLegendado(entry) {
   return /legendad|\(\s*l\s*\)/i.test(
     `${entry.group || ''} ${entry.originalTitle || ''} ${entry.title || ''}`
@@ -8074,11 +8669,18 @@ function audioFor(entry) {
 function qualityLabelFor(entry) {
   const text = `${entry?.group || ''} ${entry?.originalTitle || ''} ${entry?.title || ''} ${entry?.name || ''} ${entry?.xtreamQuality || ''} ${entry?.xtreamTitle || ''}`;
   const base = qualityFor(entry);
-  const extras = [
-    /\bhdr10\+?\b/i.test(text) ? 'HDR10+' : /\bhdr\b/i.test(text) ? 'HDR' : '',
-    /\bdolby[ ._-]?vision\b|\bdv\b/i.test(text) ? 'DV' : ''
-  ].filter(Boolean);
-  return [base, ...extras].filter(Boolean).join(' ');
+  const hdr = /\bhdr10\+?\b/i.test(text) ? 'HDR10+' : /\bhdr\b/i.test(text) ? 'HDR' : '';
+  const dolbyVision = /\bdolby[ ._-]?vision\b|\bdv\b/i.test(text) ? 'DV' : '';
+  const codec = /\b(?:h\.?265|hevc)\b/i.test(text) ? 'H.265'
+    : /\b(?:h\.?264|avc)\b/i.test(text) ? 'H.264' : '';
+  const language = isLegendado(entry) ? 'Legendado' : isDublado(entry) ? 'Dublado' : '';
+  return [base, hdr, dolbyVision, codec, language].filter(Boolean).join(' • ');
+}
+
+function livePlayerStreamName(entry, providerName) {
+  const channelName = livePlayerChannelName(entry);
+  const quality = qualityLabelFor(entry);
+  return `📺 ${channelName} • ${quality} • ${friendlyServerName(providerName)}`;
 }
 
 function qualityFor(entry) {
@@ -8185,6 +8787,75 @@ async function collectEntries(
   }
 
   return result;
+}
+
+// Cache em memória das entradas TV da playlist (o JSONL tem dezenas de MB).
+const m3uTvIndex = { mtimeMs: 0, entries: null, logos: null };
+function m3uLogoKey(title) {
+  return normalizeMatch(String(title || ''))
+    .replace(/\b(?:4k|fhd|hd|sd|h265|hevc|1080p|720p|fhd2|hd2|sd2|backup|alternativo|opc\w*)\b/g, ' ')
+    .replace(/\b\d{1,2}\b/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+function m3uFallbackLogo(entry) {
+  if (!entry?.logo || !m3uTvIndex.logos) return entry?.logo;
+  return m3uTvIndex.logos.get(m3uLogoKey(entry.title)) || entry.logo;
+}
+function m3uChannelPoster(entry) {
+  const base = addonPublicBaseUrl();
+  if (!base) return '';
+  try {
+    const url = new URL('/api/channel-poster', `${base}/`);
+    url.searchParams.set('name', entry?.title || 'Canal');
+    url.searchParams.set('group', entry?.group || 'TV ao vivo');
+    return url.toString();
+  } catch { return ''; }
+}
+const m3uExternalLogos = { at: 0, map: null, loading: null };
+async function loadExternalChannelLogos() {
+  if (m3uExternalLogos.map && Date.now() - m3uExternalLogos.at < 30 * 60 * 1000) return m3uExternalLogos.map;
+  if (m3uExternalLogos.loading) return m3uExternalLogos.loading;
+  m3uExternalLogos.loading = (async () => {
+    const lists = await Promise.all([
+      withTimeout(LiveTv._test.getChannels().catch(() => []), 15000, []),
+      withTimeout(LiveTv._test.getEmbedCanaisChannels().catch(() => []), 15000, []),
+      withTimeout(LiveTv._test.getEmbedTvChannels().catch(() => []), 15000, [])
+    ]);
+    const map = new Map();
+    for (const channel of lists.flat()) {
+      const key = m3uLogoKey(channel?.name || channel?.title);
+      if (!key || map.has(key)) continue;
+      const image = channelImageCandidates(channel)[0];
+      if (image) map.set(key, image);
+    }
+    m3uExternalLogos.map = map;
+    m3uExternalLogos.at = Date.now();
+    sourceLog('m3u-external-logos-ready', { logos: map.size });
+    return map;
+  })().catch(() => new Map()).finally(() => { m3uExternalLogos.loading = null; });
+  return m3uExternalLogos.loading;
+}
+async function m3uEntriesForType(type, group, genre) {
+  if (type !== 'tv' || group || genre) return collectEntries(type, group, genre);
+  let mtimeMs = 0;
+  try { mtimeMs = fs.statSync(CACHE_FILE).mtimeMs; } catch { /* sem cache */ }
+  if (m3uTvIndex.entries && m3uTvIndex.mtimeMs === mtimeMs) return m3uTvIndex.entries;
+  const all = await collectEntries('tv', '', '');
+  const logos = new Map();
+  for await (const entry of entriesFromDisk()) {
+    if (entry?.type !== 'tv' || !entry.logo) continue;
+    const key = m3uLogoKey(entry.title);
+    if (key && !logos.has(key)) logos.set(key, entry.logo);
+  }
+  m3uTvIndex.entries = all;
+  m3uTvIndex.logos = logos;
+  m3uTvIndex.mtimeMs = mtimeMs;
+  if (all.some((entry) => !entry.logo)) {
+    const external = await loadExternalChannelLogos().catch(() => new Map());
+    for (const [key, image] of external) if (!logos.has(key)) logos.set(key, image);
+  }
+  sourceLog('m3u-tv-index-ready', { entries: all.length, logos: logos.size });
+  return all;
 }
 
 async function collectSeriesCatalog(
@@ -8316,21 +8987,27 @@ builder.defineCatalogHandler(
       if (LiveTv.handlesCatalog(id)) return await LiveTv.catalog(type, id, extra);
       const xtreamType = id === 'm3u-movies' ? 'movie' : id === 'm3u-series' ? 'series' : id === 'm3u-tv' ? 'tv' : type;
       if (xtreamType === 'tv') {
-        const outcome = await catalogXtreamWithFallback(xtreamType, extra);
-        if (outcome.metas.length) {
-          sourceLog('catalog-primary-xtream-ready', {
-            type: xtreamType,
-            source: outcome.sourceId,
-            mode: outcome.phase,
-            count: outcome.metas.length
+        // "Iracemaflix • TV ao vivo" vem da playlist M3U (clbtw). O Xtream
+        // só entra quando não há M3U configurada.
+        if (M3U_SOURCES.length && id === 'm3u-tv') {
+          sourceLog('catalog-tv-m3u-primary', { m3uSources: M3U_SOURCES.length });
+        } else {
+          const outcome = await catalogXtreamWithFallback(xtreamType, extra);
+          if (outcome.metas.length) {
+            sourceLog('catalog-primary-xtream-ready', {
+              type: xtreamType,
+              source: outcome.sourceId,
+              mode: outcome.phase,
+              count: outcome.metas.length
+            });
+            return { metas: outcome.metas };
+          }
+          sourceLog('catalog-tv-empty-after-source-fallbacks', {
+            sources: CATALOG_XTREAM_SOURCE_IDS,
+            reason: 'Render e fallback local single-source sem resultados'
           });
-          return { metas: outcome.metas };
+          return { metas: [] };
         }
-        sourceLog('catalog-tv-empty-after-source-fallbacks', {
-          sources: CATALOG_XTREAM_SOURCE_IDS,
-          reason: 'Render e fallback local single-source sem resultados'
-        });
-        return { metas: [] };
       }
       if (['movie', 'series'].includes(xtreamType) && (XTREAM_ENABLED || XTREAM_API_BASE)) {
         const outcome = await catalogXtreamWithFallback(xtreamType, extra);
@@ -8438,14 +9115,18 @@ builder.defineCatalogHandler(
 
       const typedEntries = requestedType === 'series'
         ? await collectSeriesCatalog(requestedGroup, genre)
-        : await collectEntries(requestedType, requestedGroup, genre);
+        : await m3uEntriesForType(requestedType, requestedGroup, genre);
 
       const metas =
         requestedType === 'movie'
           ? typedEntries.map(movieMeta)
 
           : requestedType === 'tv'
-            ? typedEntries.map(tvMeta)
+            ? typedEntries.map((entry) => {
+                if (entry.logo) return tvMeta(entry);
+                const logo = m3uFallbackLogo(entry) || m3uChannelPoster(entry);
+                return tvMeta({ ...entry, logo });
+              })
 
             : typedEntries.map(
                 seriesCatalogMeta
@@ -9068,19 +9749,37 @@ builder.defineStreamHandler(
     }
 
     if (type === 'tv') {
+      await ensureEpg().catch((error) => {
+        sourceLog('epg-tv-stream-error', { message: String(error?.message || error).slice(0, 160) });
+      });
       const entry =
         await findEntry(id);
       const xtreamEntries = entry
-        ? await findXtreamEntriesByTitle('tv', entry.title)
+        ? await withTimeout(findXtreamEntriesByTitle('tv', entry.title), 6000, [])
         : [];
       const selectedXtreamEntries = filterEntriesToSelectedQuality(xtreamEntries, entry);
       const related = entry
         ? filterEntriesToSelectedQuality(await findRelatedEntries('tv', entry), entry)
         : [];
 
-      return {
-        streams: entry ? streamsForEntries(selectedXtreamEntries.length ? selectedXtreamEntries : related) : []
-      };
+      const baseStreams = entry
+        ? streamsForEntries(selectedXtreamEntries.length ? selectedXtreamEntries : related.length ? related : [entry])
+        : [];
+      const providerStreams = entry ? await m3uLiveProviderStreams(entry) : [];
+      const existingProviders = new Set(baseStreams.map(m3uLiveProviderKey).filter(Boolean));
+      const existingUrls = new Set(baseStreams.map((stream) => stream.url).filter(Boolean));
+      const additionalStreams = providerStreams.filter((stream) => {
+        const provider = m3uLiveProviderKey(stream);
+        if (existingUrls.has(stream.url) || (provider && existingProviders.has(provider))) return false;
+        if (provider) existingProviders.add(provider);
+        if (stream.url) existingUrls.add(stream.url);
+        return true;
+      });
+      sourceLog('m3u-tv-stream-sources', {
+        id: String(id), base: baseStreams.length,
+        addedProviders: additionalStreams.map((stream) => m3uLiveProviderKey(stream))
+      });
+      return { streams: [...baseStreams, ...additionalStreams] };
     }
 
     const match =
@@ -9438,6 +10137,70 @@ registerHomepageTmdbProxy(app, { getApiKey: () => TMDB_API_KEY });
 app.get('/healthz', (_req, res) => {
   res.status(200).json({ ok: true, service: 'iracemaflix' });
 });
+app.get('/api/event-poster', async (req, res) => {
+  const esc = (value) => String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const fetchImageData = async (value) => {
+    const source = String(value || '').replace(/w_34,h_34/g, 'w_256,h_256');
+    if (!/^https?:\/\//i.test(source)) return '';
+    try {
+      const response = await fetch(source, { signal: AbortSignal.timeout(8000) });
+      if (!response.ok) return '';
+      const type = response.headers.get('content-type') || 'image/png';
+      return `data:${type};base64,${Buffer.from(await response.arrayBuffer()).toString('base64')}`;
+    } catch { return ''; }
+  };
+  const home = esc(req.query.home || 'Casa');
+  const away = esc(req.query.away || 'Fora');
+  const competition = esc(req.query.competition || 'Esportes');
+  const homeLogo = esc(await fetchImageData(req.query.homeLogo));
+  const awayLogo = esc(await fetchImageData(req.query.awayLogo));
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="675" viewBox="0 0 1200 675"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#101d3b"/><stop offset=".5" stop-color="#182a55"/><stop offset="1" stop-color="#271449"/></linearGradient></defs><rect width="1200" height="675" rx="36" fill="url(#bg)"/><text x="600" y="82" text-anchor="middle" fill="#9eeaf0" font-family="Arial,sans-serif" font-size="28" font-weight="700">${competition}</text><text x="600" y="135" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-size="24" font-weight="700">EVENTO ESPORTIVO</text>${homeLogo ? `<image href="${homeLogo}" x="145" y="175" width="270" height="270" preserveAspectRatio="xMidYMid meet"/>` : ''}${awayLogo ? `<image href="${awayLogo}" x="785" y="175" width="270" height="270" preserveAspectRatio="xMidYMid meet"/>` : ''}<text x="280" y="515" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-size="27" font-weight="700">${home}</text><text x="600" y="345" text-anchor="middle" fill="#9eeaf0" font-family="Arial,sans-serif" font-size="48" font-weight="900">X</text><text x="920" y="515" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-size="27" font-weight="700">${away}</text></svg>`;
+  res.set('Cache-Control', 'public, max-age=300').type('image/svg+xml').send(svg);
+});
+// Capa com o nome do canal quando a lista e as outras fontes não trazem logo.
+app.get('/api/channel-poster', (req, res) => {
+  const esc = (value) => String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const name = String(req.query.name || 'Canal').slice(0, 60);
+  const group = String(req.query.group || 'TV ao vivo').replace(/^Canais\s*\|\s*/i, '').slice(0, 40);
+  const size = name.length > 22 ? 64 : name.length > 14 ? 80 : 104;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1f3a"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient></defs><rect width="1200" height="675" fill="url(#bg)"/><circle cx="600" cy="300" r="120" fill="rgba(255,255,255,0.12)"/><rect x="560" y="260" width="80" height="56" rx="10" fill="none" stroke="#fff" stroke-width="6"/><polygon points="588,274 588,302 612,288" fill="#fff"/><text x="600" y="500" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="${size}" fill="#fff">${esc(name)}</text><text x="600" y="570" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="34" fill="#c7d2fe">${esc(group)} • TV ao vivo</text></svg>`;
+  res.set('Cache-Control', 'public, max-age=3600').type('image/svg+xml').send(svg);
+});
+app.get('/api/eventos-esportivos', async (req, res) => {
+  try {
+    const gui = await LiveTv._test.getGuiRepoEvents().catch(() => []);
+    const guiItems = gui.map((event) => {
+      const source = Array.isArray(event.providerSources) ? event.providerSources[0] || {} : {};
+      const card = source.card || {};
+      const time = String(event.timeStr || '').match(/^\d{1,2}:\d{2}$/) ? event.timeStr : '';
+      const date = String(event.id || '').match(/:(\d{8})$/)?.[1] || '';
+      const posterUrl = new URL('/api/event-poster', `${req.protocol}://${req.get('host')}`);
+      posterUrl.searchParams.set('home', card.homeName || '');
+      posterUrl.searchParams.set('away', card.awayName || '');
+      posterUrl.searchParams.set('homeLogo', card.homeLogo || '');
+      posterUrl.searchParams.set('awayLogo', card.awayLogo || '');
+      posterUrl.searchParams.set('competition', event.competition || 'Esportes');
+      return {
+        ...event,
+        title: event.title || event.name || 'Evento esportivo',
+        status: event.isLive ? 'live' : 'upcoming',
+        statusBadge: event.statusBadge || (event.isLive ? 'AO VIVO' : 'EM BREVE'),
+        start_time: date && time ? `${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6,8)} ${time}:00` : event.start_time || '',
+        category: event.category || 'Esportes',
+        competition: event.competition || '',
+        visual_model: card.homeName && card.awayName ? 'versus' : 'event',
+        time1_name: card.homeName || '', time1: String(card.homeLogo || '').replace(/w_34,h_34/g, 'w_256,h_256'),
+        time2_name: card.awayName || '', time2: String(card.awayLogo || '').replace(/w_34,h_34/g, 'w_256,h_256'),
+        poster: event.poster || source.poster || posterUrl.toString(),
+        embeds: source.playerUrl ? [{ provider: source.providerLabel || source.provider || 'GuiRepo', embed_url: source.playerUrl }] : []
+      };
+    });
+    const items = guiItems;
+    res.set('Cache-Control', 'no-store').json(items);
+  } catch (error) {
+    res.status(502).json({ error: `Eventos esportivos indisponíveis: ${String(error.message || error)}` });
+  }
+});
 app.get('/api/iracemaAI', (_req, res) => {
   res.json({ name: 'IracemaAI', primary: 'lady', primaryLabel: 'IracemaAI', models: IRACEMA_AI_MODELS });
 });
@@ -9692,6 +10455,13 @@ app.get('/', (_req, res) => {
 if (require.main === module) {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[IRACEMAFLIX] HTTP pronto | porta=${PORT} | prazo total=${IMDB_STREAM_TIMEOUT_MS}ms | cada fonte ≤25s | M3U=${M3U_SOURCES.length ? 'configurada' : 'desativada'}`);
+    // A lista M3U (clbtw) é grande; baixa em segundo plano para o Stremio
+    // já encontrar o cache pronto na aba "TV ao vivo".
+    if (M3U_SOURCES.length) {
+      ensurePlaylist()
+        .then((state) => console.log(`[IRACEMAFLIX] M3U pronta | itens=${state?.count || 0}`))
+        .catch((error) => console.error(`[IRACEMAFLIX] M3U indisponível | ${String(error.message || error).slice(0, 160)}`));
+    }
   });
   server.on('error', (error) => { console.error('Não foi possível iniciar o addon:', error); process.exitCode = 1; });
 }
@@ -9700,6 +10470,7 @@ module.exports = app;
 module.exports.app = app;
 module.exports._test = {
     PROVIDERS,
+    eventStatus,
     catalogXtreamSourceIds: [...CATALOG_XTREAM_SOURCE_IDS],
     xtreamCategoryMatches,
     formatSourceStatusSummary,

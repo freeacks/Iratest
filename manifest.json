@@ -132,6 +132,7 @@
           "name": "genre",
           "isRequired": false,
           "options": [
+            "Canais | Jogos do Dia",
             "Canais | Variedades",
             "Canais | Filmes e Séries",
             "Canais | HBO",
@@ -164,15 +165,21 @@
             "Canais | Legendados",
             "Canais | 4K [FHDR]",
             "Canais | 24 Horas",
+            "Canais | Adultos",
             "Canais | [24H] YouTube",
             "Canais | [24H] Series",
             "Canais | [24H] Pegadinhas",
             "Canais | [24H] Outros",
+            "Canais | [24H] Filmes",
             "Canais | [24H] Músicas",
             "Canais | [24H] Desenhos",
             "Canais | [24H] Animes",
             "Canais | Reality Shows"
           ]
+        },
+        {
+          "name": "skip",
+          "isRequired": false
         }
       ]
     },
@@ -190,51 +197,27 @@
           "isRequired": false,
           "options": [
             "Canais Abertos",
+            "TV Aberta",
+            "Canais 24h",
             "Documentários",
             "Entretenimento",
             "Esportes",
             "Filmes e Séries",
             "Infantil",
-            "Notícias"
-          ]
-        }
-      ]
-    },
-    {
-      "type": "tv",
-      "id": "iracematv_embedtv",
-      "name": "Iracemaflix • TV",
-      "extra": [
-        {
-          "name": "search",
-          "isRequired": false
-        },
-        {
-          "name": "genre",
-          "isRequired": false,
-          "options": [
+            "Notícias",
+            "Religiosos",
+            "Variedades",
             "A Fazenda 18",
-            "Abertos",
-            "Canais 24h",
-            "Documentarios",
-            "Esportes",
-            "Filmes e Séries",
-            "Infantil",
-            "Noticias",
             "Portugal",
-            "Variedades"
+            "Outros"
           ]
-        },
-        {
-          "name": "skip",
-          "isRequired": false
         }
       ]
     },
     {
       "type": "tv",
       "id": "iracematv_events",
-      "name": "IracemaTV • Eventos ao Vivo",
+      "name": "IracemaTV • Eventos esportivos",
       "extra": [
         {
           "name": "search",
@@ -254,80 +237,6 @@
             "Golfe",
             "Outros"
           ]
-        }
-      ]
-    },
-    {
-      "type": "tv",
-      "id": "iracematv_upcoming",
-      "name": "IracemaTV • Próximos Eventos",
-      "extra": [
-        {
-          "name": "search",
-          "isRequired": false
-        },
-        {
-          "name": "genre",
-          "isRequired": false,
-          "options": [
-            "Futebol",
-            "Basquete",
-            "Beisebol",
-            "Hóquei",
-            "Vôlei",
-            "Rugby",
-            "MMA",
-            "Golfe",
-            "Outros"
-          ]
-        }
-      ]
-    },
-    {
-      "type": "tv",
-      "id": "iracematv_all_events",
-      "name": "IracemaTV • Todos os Eventos",
-      "extra": [
-        {
-          "name": "search",
-          "isRequired": false
-        },
-        {
-          "name": "genre",
-          "isRequired": false,
-          "options": [
-            "Futebol",
-            "Basquete",
-            "Beisebol",
-            "Hóquei",
-            "Vôlei",
-            "Rugby",
-            "MMA",
-            "Golfe",
-            "Outros"
-          ]
-        }
-      ]
-    },
-    {
-      "type": "tv",
-      "id": "iracematv_agenda",
-      "name": "IracemaTV • Agenda esportiva",
-      "extra": [
-        {
-          "name": "search",
-          "isRequired": false
-        }
-      ]
-    },
-    {
-      "type": "tv",
-      "id": "iracematv_guirepo_events",
-      "name": "IracemaTV • Jogos ao Vivo",
-      "extra": [
-        {
-          "name": "search",
-          "isRequired": false
         }
       ]
     },
