@@ -46,9 +46,21 @@ function normalizeXtreamSources(sources) {
   });
 }
 
+function mergePrivateXtreamSources(localSources, privateSources) {
+  const merged = new Map(localSources.map((source) => [String(source.id).toLowerCase(), source]));
+  for (const source of privateSources) {
+    const id = String(source?.id || '').trim().toLowerCase();
+    if (id) merged.set(id, source);
+  }
+  return [...merged.values()];
+}
+
+const localXtreamSources = readLocalXtreamSources();
 const XTREAM_SOURCES = Array.isArray(privateConfig.xtream)
-  ? normalizeXtreamSources(privateConfig.xtream)
-  : normalizeXtreamSources(readLocalXtreamSources());
+  ? normalizeXtreamSources(privateConfig.xtream.length
+    ? mergePrivateXtreamSources(localXtreamSources, privateConfig.xtream)
+    : [])
+  : normalizeXtreamSources(localXtreamSources);
 
 const localEpgPath = path.join(ROOT, 'epg.json');
 const localEpgSources = fs.existsSync(localEpgPath)
